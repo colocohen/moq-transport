@@ -1,0 +1,42 @@
+{
+  "name": "moq-transport",
+  "version": "0.0.2",
+  "description": "Media over QUIC Transport (MOQT, draft-ietf-moq-transport-22) for browsers and Node.js",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": {
+      "import": "./index.js",
+      "require": "./dist/moqt.cjs"
+    }
+  },
+  "files": [
+    "index.js",
+    "src/",
+    "dist/",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build:browser": "node build-browser.js",
+    "test": "node tests/wire.test.js && node tests/session.test.js && node tests/reorder.test.js && node tests/fetch.test.js && node tests/namespace.test.js && node tests/params.test.js && node tests/objects.test.js && node tests/migration.test.js && node tests/publisher.test.js && node tests/quico.test.js && node tests/loc.test.js && node tests/msf.test.js"
+  },
+  "license": "Apache-2.0",
+  "author": "colocohen",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "moq",
+    "moqt",
+    "media-over-quic",
+    "quic",
+    "webtransport",
+    "loc",
+    "msf",
+    "streaming",
+    "live",
+    "relay"
+  ],
+  "dependencies": {}
+}
