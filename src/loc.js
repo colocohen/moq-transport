@@ -1,6 +1,6 @@
 /**
  * moqt/src/loc.js — LOC packaging of WebCodecs chunks
- * (draft-ietf-moq-loc-04).
+ * (draft-ietf-moq-loc-05).
  *
  * LOC maps one EncodedVideoChunk / EncodedAudioChunk to one MOQT object:
  * the chunk's bytes, untouched, are the payload; metadata rides as Object
@@ -14,22 +14,36 @@
  *   0x0F AUDIO_CONFIG         bytes: AudioDecoderConfig.description
  *   0x0C AUDIO_LEVEL          vi64, low 8 bits = RFC 6464 byte
  *   0x09 VIDEO_FRAME_MARKING  1-3 bytes, RFC 9626
+ *   0x11 CODEC_STRING         bytes: the WebCodecs codec string in UTF-8
+ *                             (AudioDecoderConfig / VideoDecoderConfig
+ *                             .codec), Track or Object
  *
  * (LOC Private Properties exist only with Secure Objects; without
  * encryption the payload is the chunk alone.)
  *
  * Choices where the draft allows more than one placement (it lists
- * TIMESCALE and both configs as "Track, Object"; moq-wg/loc #16, #18 and
- * #30 are still open on this):
+ * TIMESCALE, both configs and CODEC_STRING as "Track, Object";
+ * moq-wg/loc #16, #18 and #30 are still open on this):
  *
  *   TIMESCALE    once, as a Track Property (1 000 000: WebCodecs
  *                timestamps are media-time µs, not wall-clock)
  *   VIDEO_CONFIG on every keyframe that has a description — a late
  *                joiner starts at a keyframe, and a resolution change
  *                carries its new config on the keyframe it applies to
- *   AUDIO_CONFIG once, as a Track Property (one object per chunk would
- *                put ~19 B of OpusHead on every 20 ms packet); on an
- *                object only when it changes mid-track
+ *   AUDIO_CONFIG opts.audioConfigOn 'track' (default): once, as a Track
+ *                Property (one per object would put ~19 B of OpusHead on
+ *                every 20 ms packet). MSF § 12.2 makes that a promise —
+ *                Track property = immutable — so a config that changes
+ *                mid-track is refused (write throws). 'object': on every
+ *                object (each audio chunk is its group's first object),
+ *                never on the track; it may change
+ *   CODEC_STRING as a Track Property once known (opts.codec, else the
+ *                encoder's first decoderConfig). Video, whose subscribers
+ *                may be accepted before the encoder's first output: also
+ *                on every keyframe, like VIDEO_CONFIG — unless opts.codec
+ *                gave it from the start, then only on a keyframe where it
+ *                changes. Audio (accepted only after the first output):
+ *                on an object only when it changes
  *
  * The receiver accepts every placement: an object's value wins over the
  * track's.
@@ -37,8 +51,25 @@
  * Object model (LOC § Examples):
  *   video  a keyframe opens a group; Object ID counts frames from 0 in
  *          decode order. Temporal layer N (metadata.svc.temporalLayerId)
- *          rides in Subgroup N, with VIDEO_FRAME_MARKING
+ *          is the object's layer (TrackPublisher limitLayers), marked
+ *          with VIDEO_FRAME_MARKING
  *   audio  every chunk is its own group, object 0
+ *
+ * Streams (MSF § LOC to MOQT Stream mapping — LOC itself leaves this
+ * open): opts.streamMapping 'group' (default: every object of a group in
+ * Subgroup 0, in Object ID order — one stream per group, all layers in
+ * it) or 'object' (every object in its own subgroup, Subgroup ID = Object
+ * ID). MSF allows no other mapping, so no subgroup per layer. Datagrams
+ * (opts.delivery 'datagram' / 'deltas') are plain MOQT delivery that MSF
+ * has no mapping for: such a track cannot be described in an MSF catalog
+ * (msf.js locTrack refuses it).
+ *
+ * Group IDs (MSF § Group numbering): from opts.firstGroupId (default the
+ * wall clock in ms), +1 per group. opts.previousGroupId (the last one
+ * before a restart, when known) makes the first group say how many IDs
+ * were skipped (PRIOR_GROUP_ID_GAP). Alternate tracks (opts.altGroup)
+ * MUST start at one identical Group ID (MSF § 4.3): firstGroupId is
+ * required with altGroup (msf.js AlternateGroup hands it out).
  *
  * Three parts:
  *   buildLocProperties / parseLocProperties  pure
@@ -48,11 +79,34 @@
  */
 
 import EventEmitter from './events.js';
-import { PROPERTY, allProperties, buildImmutable } from './wire.js';
+import { PROPERTY, allProperties, buildImmutable, normU64, addExact } from './wire.js';
 import { Reorderer } from './reorder.js';
 import { TrackPublisher } from './publisher.js';
 
 var MICROS = 1000000;
+
+/**
+ * Where a publisher's Group IDs start (MSF § 6.1): opts.firstGroupId, else
+ * the wall clock in ms — above opts.previousGroupId (the last Group ID
+ * before a restart: "the new starting Group ID MUST be greater"), whose
+ * gap the first group signals (PRIOR_GROUP_ID_GAP, SHOULD).
+ * → { firstGroupId, priorGap }. Throws if firstGroupId is not above it.
+ */
+export function restartGroups(opts, who) {
+  var prev = opts.previousGroupId, first = opts.firstGroupId;
+  if (prev !== undefined && (typeof prev !== 'number' || !Number.isInteger(prev) || prev < 0)) throw new TypeError(who + ': previousGroupId is an integer ≥ 0');
+  if (first === undefined && prev !== undefined) first = Math.max(Date.now(), prev + 1);
+  if (prev !== undefined && first <= prev) throw new RangeError(who + ': firstGroupId ' + first + ' is not above previousGroupId ' + prev + ' (MSF § 6.1)');
+  return { firstGroupId: first, priorGap: prev !== undefined && first > prev + 1 ? first - prev - 1 : 0 };
+}
+
+// LOC § Codec String (draft-05). Not in wire.js's PROPERTY table (yet).
+export var CODEC_STRING = PROPERTY.CODEC_STRING !== undefined ? PROPERTY.CODEC_STRING : 0x11;
+var UTF8 = new TextEncoder();
+var UNUTF8 = new TextDecoder('utf-8', { fatal: true });
+
+// MSF § LOC to MOQT Stream mapping.
+export var STREAM_MAPPING = { GROUP: 'group', OBJECT: 'object' };
 
 
 // ═══════════════════════════════════════════════════════════════════
@@ -68,6 +122,7 @@ var MICROS = 1000000;
  *   audioLevel    { level: 0..127 (−dBov), voice: bool }
  *   frameMarking  { start, end, independent, discardable, baseSync,
  *                   tid, lid, tl0PicIdx } — see buildFrameMarking
+ *   codec         the WebCodecs codec string, e.g. 'avc1.42e01f'
  * @returns {Array<{type, value}>}
  */
 export function buildLocProperties(m) {
@@ -78,6 +133,7 @@ export function buildLocProperties(m) {
   if (m.audioConfig) p.push({ type: PROPERTY.AUDIO_CONFIG, value: m.audioConfig });
   if (m.audioLevel) p.push({ type: PROPERTY.AUDIO_LEVEL, value: buildAudioLevel(m.audioLevel) });
   if (m.frameMarking) p.push({ type: PROPERTY.VIDEO_FRAME_MARKING, value: buildFrameMarking(m.frameMarking) });
+  if (m.codec !== undefined) p.push({ type: CODEC_STRING, value: buildCodecString(m.codec) });
   return p;
 }
 
@@ -102,8 +158,26 @@ export function parseLocProperties(list) {
     else if (t === PROPERTY.AUDIO_CONFIG) m.audioConfig = v;
     else if (t === PROPERTY.AUDIO_LEVEL) m.audioLevel = parseAudioLevel(v);
     else if (t === PROPERTY.VIDEO_FRAME_MARKING) m.frameMarking = parseFrameMarking(v);
+    else if (t === CODEC_STRING) m.codec = parseCodecString(v);
   }
   return m;
+}
+
+// LOC § Codec String: the string's UTF-8 (WebCodecs holds it as UTF-16).
+// A codec string is never empty and has no unpaired surrogate, which has
+// no UTF-8.
+export function buildCodecString(codec) {
+  if (typeof codec !== 'string' || !codec) throw new TypeError('LOC: the codec string must be a non-empty string');
+  if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(codec)) {
+    throw new TypeError('LOC: the codec string has an unpaired surrogate (no UTF-8 for it)');
+  }
+  return UTF8.encode(codec);
+}
+
+export function parseCodecString(v) {
+  if (!(v instanceof Uint8Array) || !v.length) throw new Error('LOC: CODEC_STRING must be non-empty bytes');
+  try { return UNUTF8.decode(v); }
+  catch (e) { throw new Error('LOC: CODEC_STRING is not UTF-8'); }
 }
 
 // RFC 6464 § 3: V (voice activity) in the top bit, level 0..127 below.
@@ -190,7 +264,8 @@ function chunkBytes(chunk) {
 // A TrackPublisher (src/publisher.js): one track, every subscriber,
 // accept() / addWriter(), group numbering, the cache for fills — all
 // from there. What LOC adds: a keyframe opens a group (every audio chunk
-// is one), the LOC properties, and which subgroup an object rides in.
+// is one), the LOC properties, and which subgroup an object rides in
+// (MSF's stream mapping).
 //
 // Video keeps the current group (GOP) in a TrackCache (`cacheGroups`,
 // default 1; 0 = none), so a subscriber that asks for a fill gets a
@@ -202,22 +277,37 @@ function chunkBytes(chunk) {
  *   kind             'video' | 'audio'
  *   scalabilityMode  the encoder's, e.g. 'L1T3' — lets frame marking say
  *                    which frames are discardable / base-layer synced
- *   firstGroupId     default Date.now() (see TrackPublisher)
+ *   firstGroupId     default Date.now() (see TrackPublisher), above
+ *                    previousGroupId
+ *   previousGroupId  the last Group ID of this track before a restart, when
+ *                    known: its first object then carries PRIOR_GROUP_ID_GAP
+ *                    (MSF § 6.1: SHOULD)
+ *   altGroup         the MSF alternate group this track belongs to: needs
+ *                    firstGroupId, the same for every track of the group
+ *                    (MSF § 4.3; msf.js AlternateGroup)
+ *   audioConfigOn    audio: 'track' (default) | 'object' — where
+ *                    AUDIO_CONFIG goes (see the header; MSF § 12.2)
  *   cacheGroups      groups kept for fills (video 1, audio 0)
  *   cacheBytes       cap on the cache, default 16 MB
  *   immutable        true: the LOC properties travel inside Immutable
  *                    Properties (0xB), which relays must pass unchanged
  *   delivery         'subgroup' (default) | 'datagram' | 'deltas' (video:
- *                    keyframes on streams, other frames as datagrams) — an
- *                    object too large for a datagram on a subscriber's
- *                    transport goes on a stream instead, for that subscriber
- *                    (§ Objects: the original publisher picks each object's
- *                    mode; TrackWriter datagram 'fit')
+ *                    keyframes on streams, other frames as datagrams) — the
+ *                    datagram objects go as datagram 'fit' (see
+ *                    TrackPublisher / TrackWriter for what happens to one
+ *                    too large). Only 'subgroup' has an MSF stream mapping:
+ *                    a datagram-delivered track has no catalog entry
+ *                    (locTrack refuses it)
  *   maxDatagramPayload  optional: payloads above this go on streams even
  *                    where a datagram would fit (default: no such limit)
  *   minGroupMs       video: the shortest group (GOP) a subscriber's request
  *                    for a new one may cause — 'keyframeRequest' waits until
  *                    the current group is that old (default 0)
+ *   codec            the codec string, when known before the encoder's first
+ *                    output (CODEC_STRING on the track from the start)
+ *   streamMapping    'group' (default) | 'object' — MSF § LOC to MOQT Stream
+ *                    mapping; say the same in the catalog (locTrack's
+ *                    streamMapping)
  *
  * Events: 'keyframeRequest' (video) — a subscriber asked for a new group
  * (§ NEW GROUP REQUEST; the track declares DYNAMIC_GROUPS): encode the
@@ -228,8 +318,16 @@ export function LocPublisher(opts) {
     throw new TypeError("LocPublisher: kind must be 'video' or 'audio'");
   }
   var self = this;
+  if (opts.altGroup !== undefined) {
+    if (typeof opts.altGroup !== 'number' || !Number.isInteger(opts.altGroup)) throw new TypeError('LocPublisher: altGroup is an integer');
+    if (opts.firstGroupId === undefined) throw new TypeError('LocPublisher: tracks of an alternate group MUST start at the identical Group ID (MSF § 4.3) — give every one the same firstGroupId (msf.js AlternateGroup does)');
+  }
+  if (opts.audioConfigOn !== undefined && opts.audioConfigOn !== 'track' && opts.audioConfigOn !== 'object') {
+    throw new TypeError("LocPublisher: audioConfigOn is 'track' or 'object'");
+  }
+  var start = restartGroups(opts, 'LocPublisher');
   TrackPublisher.call(this, {
-    firstGroupId: opts.firstGroupId,
+    firstGroupId: start.firstGroupId,
     cacheGroups: opts.cacheGroups !== undefined ? opts.cacheGroups : (opts.kind === 'video' ? 1 : 0),
     cacheBytes: opts.cacheBytes,
     trackProperties: function () { return self._wrap(self._locTrackProperties()); },
@@ -245,6 +343,17 @@ export function LocPublisher(opts) {
     throw new TypeError("LocPublisher: delivery is 'subgroup', 'datagram' or 'deltas'");
   }
   this._delivery = opts.delivery || 'subgroup';
+  this.delivery = this._delivery;
+  this.altGroup = opts.altGroup;
+  this.audioConfigOn = opts.kind === 'audio' ? (opts.audioConfigOn || 'track') : undefined;
+  this._priorGap = start.priorGap;
+  if (opts.streamMapping !== undefined && opts.streamMapping !== STREAM_MAPPING.GROUP && opts.streamMapping !== STREAM_MAPPING.OBJECT) {
+    throw new TypeError("LocPublisher: streamMapping is 'group' or 'object'");
+  }
+  this.streamMapping = opts.streamMapping || STREAM_MAPPING.GROUP;
+  if (opts.codec !== undefined) buildCodecString(opts.codec);   // checks it
+  this._codec = opts.codec !== undefined ? opts.codec : null;
+  this._codecFixed = opts.codec !== undefined;        // on the track from the start
   this._maxDatagramPayload = opts.maxDatagramPayload || Infinity;
   this._immutable = !!opts.immutable;
   this._groupStartedAt = 0;
@@ -279,10 +388,17 @@ LocPublisher.prototype._keyframeRequested = function () {
 };
 LocPublisher.prototype.off = function (ev, fn) { this._ee.off(ev, fn); return this; };
 
-// Track Properties: TIMESCALE, and the audio description once known.
+LocPublisher.prototype.close = function (statusCode, reason) {
+  if (this._keyTimer) { clearTimeout(this._keyTimer); this._keyTimer = null; }
+  TrackPublisher.prototype.close.call(this, statusCode, reason);
+};
+
+// Track Properties: TIMESCALE, the codec string and (audioConfigOn
+// 'track') the audio description once known.
 LocPublisher.prototype._locTrackProperties = function () {
   var m = { timescale: MICROS };
-  if (this._audioConfig) m.audioConfig = this._audioConfig;
+  if (this._codec) m.codec = this._codec;
+  if (this._audioConfig && this.audioConfigOn === 'track') m.audioConfig = this._audioConfig;
   return buildLocProperties(m);
 };
 
@@ -301,6 +417,23 @@ LocPublisher.prototype.write = function (chunk, metadata, extra) {
   var m = { timestamp: Math.round(chunk.timestamp) };
   var tid;
 
+  var desc;
+  if (this.kind === 'audio' && dc) {
+    desc = dc.description ? toBytes(dc.description).slice() : null;
+    // A Track property is the track's for its whole life (MSF § 12.2:
+    // immutable); once subscribers may hold it, it cannot change.
+    if (this.audioConfigOn === 'track' && this._ready && !sameBytes(desc, this._audioConfig)) {
+      throw new Error("LocPublisher: the audio decoder config changed mid-track, but AUDIO_CONFIG is a Track Property (immutable, MSF § 12.2) — publish a new track, or use audioConfigOn: 'object'");
+    }
+  }
+
+  var codecChanged = false;
+  if (dc && dc.codec && dc.codec !== this._codec) {
+    buildCodecString(dc.codec);
+    codecChanged = this._codec !== null;
+    this._codec = dc.codec;
+  }
+
   if (this.kind === 'video') {
     if (dc) this._videoConfig = dc.description ? toBytes(dc.description).slice() : null;
     var key = chunk.type === 'key';
@@ -311,18 +444,20 @@ LocPublisher.prototype.write = function (chunk, metadata, extra) {
     }
     else if (this._groupId === null) return null;
     if (key && this._videoConfig) m.videoConfig = this._videoConfig;
+    // Subscribers accepted before the codec was known never got it on the
+    // track: every keyframe says it (unless opts.codec gave it up front).
+    if (key && this._codec && (!this._codecFixed || codecChanged)) m.codec = this._codec;
     var svc = metadata && metadata.svc;
     if (svc && svc.temporalLayerId !== undefined) {
       tid = svc.temporalLayerId;
       m.frameMarking = this._marking(key, tid);
     }
   } else {
+    if (dc) this._audioConfig = desc;
     this.startGroup();
-    if (dc) {
-      var desc = dc.description ? toBytes(dc.description).slice() : null;
-      if (this._ready && !sameBytes(desc, this._audioConfig)) m.audioConfig = desc;   // changed mid-track
-      this._audioConfig = desc;
-    }
+    // audioConfigOn 'object': on every object — each is its group's first.
+    if (this.audioConfigOn === 'object' && this._audioConfig) m.audioConfig = this._audioConfig;
+    if (this._ready && codecChanged) m.codec = this._codec;   // changed mid-track
     if (extra && extra.audioLevel) m.audioLevel = extra.audioLevel;
   }
 
@@ -331,25 +466,34 @@ LocPublisher.prototype.write = function (chunk, metadata, extra) {
   var payload = chunkBytes(chunk);
   var wantDatagram = this._delivery === 'datagram' || (this._delivery === 'deltas' && chunk.type !== 'key');
   var datagram = wantDatagram && payload.length <= this._maxDatagramPayload ? 'fit' : false;
-  // With datagrams in the mix no stream may say it holds the group's end.
-  var single = this._delivery === 'subgroup' && (this.kind === 'audio' || !(this._layers > 1));
-  var obj = this.publish({ subgroupId: this._subgroupFor(tid), properties: this._wrap(buildLocProperties(m)),
-                           payload: payload, lastSubgroup: single, datagram: datagram });
+  // With datagrams in the mix no stream may say it holds the group's end;
+  // nor, with layers (a subscriber limited to the base does not get the
+  // group's last object), nor one subgroup per object (which one is last
+  // is known only at the next keyframe).
+  var single = this._delivery === 'subgroup' && (this.kind === 'audio' ||
+    (!(this._layers > 1) && this.streamMapping === STREAM_MAPPING.GROUP));
+  var props = this._wrap(buildLocProperties(m));
+  // The first group after a restart: the Group IDs skipped since the last
+  // one (MSF § 6.1; TrackPublisher signals later gaps itself).
+  if (this._priorGap) { props.push({ type: PROPERTY.PRIOR_GROUP_ID_GAP, value: this._priorGap }); this._priorGap = 0; }
+  var nextObj = this._objectId === -1 ? 0 : addExact(this._objectId, 1);
+  var o = { subgroupId: this._subgroupFor(nextObj), properties: props,
+            payload: payload, lastSubgroup: single, datagram: datagram };
+  if (tid !== undefined) o.layer = tid;
+  var obj = this.publish(o);
   if (this.kind === 'audio') this.setReady();
   return { groupId: obj.groupId, subgroupId: obj.subgroupId, objectId: obj.objectId };
 };
 
 // Which stream (subgroup) an object rides in — the one place that decides.
-// One subgroup per temporal layer, so a group is one stream per layer
-// (LOC § Examples; MOQT § Subgroups: objects that depend on each other
-// share a stream). MSF § Media transmission says "each MOQT Object MUST be
-// mapped to a new MOQT Stream" — it contradicts LOC's examples and
-// MOQT's subgroup model and looks inherited from MOQT's removed
-// stream-per-object mode, so we expect it to change. If it stays: return
-// a fresh subgroup per object here (e.g. the Object ID). Receivers
-// handle both mappings either way.
-LocPublisher.prototype._subgroupFor = function (tid) {
-  return tid === undefined ? 0 : tid;
+// MSF § LOC to MOQT Stream mapping: 'group' — every object of the group
+// in one subgroup, in Object ID order; "All MOQT Objects SHOULD be placed
+// on MOQT Subgroup 0 unless streamMapping indicates otherwise", so that
+// one is 0. 'object' — each object in its own subgroup; its Object ID
+// names it. Temporal layers are not subgroups under either mode: a layer
+// is the object's `layer` (TrackPublisher), which limitLayers() uses.
+LocPublisher.prototype._subgroupFor = function (objectId) {
+  return this.streamMapping === STREAM_MAPPING.OBJECT ? objectId : 0;
 };
 
 // RFC 9626 marking for an L1Tn stream. What the sender "knows" (the RFC
@@ -380,12 +524,14 @@ function temporalLayers(mode) {
 // ═══════════════════════════════════════════════════════════════════
 //
 //   var sub = new LocSubscriber({ kind: 'video', track: track });
-//   sub.on('config', function (c) { decoder.configure({ codec: fromCatalog, description: c.description }); });
+//   sub.on('config', function (c) { decoder.configure({ codec: c.codec || fromCatalog, description: c.description }); });
 //   sub.on('chunk',  function (c) { decoder.decode(new EncodedVideoChunk(c)); });
 //
-// The codec string is not part of LOC (it comes from the MSF catalog);
-// 'config' carries only what LOC carries. Codecs without a description
-// (VP8, VP9, Annex-B) never emit 'config': configure from the catalog.
+// 'config' carries what LOC carries: the codec string (CODEC_STRING,
+// LOC draft-05) and the description. It fires before the first chunk once
+// either is known, and again when one changes. Codecs without a
+// description (VP8, VP9, Annex-B) get { codec } alone; a publisher that
+// sends no CODEC_STRING leaves the codec to the MSF catalog.
 //
 // Order and dependencies:
 //   - Objects go through a Reorderer (Group, then Object ID order).
@@ -403,7 +549,7 @@ function temporalLayers(mode) {
 //     dependencies.
 //
 // Events:
-//   'config' { description }            before the first chunk it applies to
+//   'config' { codec?, description? }   before the first chunk it applies to
 //   'chunk'  { type, timestamp, data, groupId, objectId, audioLevel?, frameMarking? }
 //            ready for new EncodedVideoChunk(...) / EncodedAudioChunk(...)
 //   'drop'   { groupId, objectId, reason: 'late' | 'need-key' | 'dependency' }
@@ -432,6 +578,7 @@ export function LocSubscriber(opts) {
   var tp = parseLocProperties(opts.track ? opts.track.properties : opts.properties);
   this._trackTimescale = tp.timescale || null;
   this._config = (this.kind === 'video' ? tp.videoConfig : tp.audioConfig) || null;
+  this._codec = tp.codec || null;
   this._configSent = false;
   this._needKey = this.kind === 'video';
   this._brokenUpper = false;
@@ -483,15 +630,19 @@ LocSubscriber.prototype._onObject = function (o) {
   var p = parseLocProperties(o.properties);
   var video = this.kind === 'video';
   var fm = p.frameMarking;
-  var key = video ? (fm ? fm.independent : o.objectId === 0) : true;
+  var key = video ? (fm ? fm.independent : normU64(o.objectId) === 0) : true;
 
   if (video && !this._accept(o, fm, key)) return;
 
   var cfg = video ? p.videoConfig : p.audioConfig;
   if (cfg && !sameBytes(cfg, this._config)) { this._config = cfg; this._configSent = false; }
-  if (!this._configSent && this._config) {
+  if (p.codec && p.codec !== this._codec) { this._codec = p.codec; this._configSent = false; }
+  if (!this._configSent && (this._config || this._codec)) {
     this._configSent = true;
-    this._ee.emit('config', { description: this._config });
+    var ev = {};
+    if (this._codec) ev.codec = this._codec;
+    if (this._config) ev.description = this._config;
+    this._ee.emit('config', ev);
   }
 
   var scale = p.timescale || this._trackTimescale;

@@ -57,8 +57,8 @@
  *
  * A fetch stream (a fill) also says which Locations it did not carry and
  * why — feed those through markRange(): non-existent ones are passed
- * silently, unknown / timed-out ones are reported as 'skip' — either
- * way, never waited for.
+ * silently, unknown / timed-out / gone ones are reported as 'skip' —
+ * either way, never waited for.
  *
  * Events:
  *   'object' (obj)   in order; status objects are consumed, not emitted
@@ -72,7 +72,7 @@
  */
 
 import EventEmitter from './events.js';
-import { OBJECT_STATUS, PROPERTY } from './wire.js';
+import { OBJECT_STATUS, normU64, addExact } from './wire.js';
 
 var DEFAULT_MAX_WAIT = 50;        // ms — about 1.5 frames at 30 fps
 var DEFAULT_MAX_BUFFERED = 512;   // objects
@@ -95,7 +95,9 @@ Reorderer.prototype.off = function (ev, fn) { this._ee.off(ev, fn); return this;
 
 Reorderer.prototype.push = function (obj) {
   if (this._closed) return;
-  var gid = obj.groupId, oid = obj.objectId;
+  // Normalized u64: Number up to 2^53 - 1, BigInt past it — exact equality
+  // and Map keys without mixing types.
+  var gid = normU64(obj.groupId), oid = normU64(obj.objectId);
   if (this._group !== null && (gid < this._group || (gid === this._group && oid < this._next))) {
     if (obj.status === undefined || obj.status === OBJECT_STATUS.NORMAL) this._ee.emit('late', obj);
     return;
@@ -103,17 +105,18 @@ Reorderer.prototype.push = function (obj) {
   var g = this._entry(gid);
   if (obj.datagram || obj.subgroupId === null || obj.subgroupId === undefined) g.unordered = true;
   else {
-    var last = g.seen.get(obj.subgroupId);
+    var sg = normU64(obj.subgroupId);
+    var last = g.seen.get(sg);
     if (last !== undefined) g.multi = true;             // a stream carrying several objects
-    if (last === undefined || oid > last) g.seen.set(obj.subgroupId, oid);
-    g.stalled.delete(obj.subgroupId);
+    if (last === undefined || oid > last) g.seen.set(sg, oid);
+    g.stalled.delete(sg);
   }
 
   // Fast path: exactly the next object, nothing held — no copy.
   var normal = obj.status === undefined || obj.status === OBJECT_STATUS.NORMAL;
   if (normal && gid === this._group && oid === this._next && this._buffered === 0 &&
       this._timer === null) {
-    this._next++;
+    this._next = addExact(this._next, 1);
     this._ee.emit('object', obj);
     return;
   }
@@ -136,19 +139,19 @@ Reorderer.prototype.push = function (obj) {
 
 /**
  * What a fetch stream said about Locations it did not carry (a Track
- * 'range' event): { kind: 'nonexistent' | 'unknown' | 'timedout',
+ * 'range' event): { kind: 'nonexistent' | 'unknown' | 'timedout' | 'gone',
  * from: {group, object}, to: {group, object} } inclusive.
  */
 Reorderer.prototype.markRange = function (r) {
   if (this._closed) return;
   var report = r.kind !== 'nonexistent';
-  var fg = Number(r.from.group), tg = Number(r.to.group);
-  var fo = Number(r.from.object), to = r.to.object === Infinity ? Infinity : Number(r.to.object);
+  var fg = normU64(r.from.group), tg = normU64(r.to.group);
+  var fo = normU64(r.from.object), to = r.to.object === Infinity ? Infinity : normU64(r.to.object);
   if (fg === tg) {
-    this._gap(fg, fo, to === Infinity ? Infinity : to + 1, report);
+    this._gap(fg, fo, to === Infinity ? Infinity : addExact(to, 1), report);
   } else {
     this._gap(fg, fo, Infinity, report);                  // tail of the first group
-    this._gap(tg, 0, to === Infinity ? Infinity : to + 1, report);
+    this._gap(tg, 0, to === Infinity ? Infinity : addExact(to, 1), report);
   }
   this._pump();
 };
@@ -190,7 +193,7 @@ Reorderer.prototype._pump = function () {
       if (obj) {
         g.objs.delete(this._next);
         this._buffered--;
-        this._next++;
+        this._next = addExact(this._next, 1);
         this._clearTimer();
         this._ee.emit('object', obj);
         continue;
@@ -256,7 +259,7 @@ Reorderer.prototype._advance = function (to) {
   if (old) { this._buffered -= old.objs.size; this._groups.delete(this._group); }
   if (to === null) {
     // Known complete with nothing newer yet: park just past this group.
-    this._group = this._group + 1;
+    this._group = addExact(this._group, 1);
     this._next = 0;
     return false;
   }

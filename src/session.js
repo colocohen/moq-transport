@@ -52,7 +52,7 @@
  * 'subscribeTracks' → PublishNamespaceRequest / SubscribeNamespaceRequest
  * / SubscribeTracksRequest. With no listener the request is refused.
  *
- * Draft: draft-ietf-moq-transport-22. In this version: SETUP, GOAWAY,
+ * Draft: draft-ietf-moq-transport-23. In this version: SETUP, GOAWAY,
  * SUBSCRIBE (with fill), PUBLISH, REQUEST_UPDATE, PUBLISH_STATE_NOTIFY,
  * PUBLISH_DONE, FETCH, TRACK_STATUS, PUBLISH_NAMESPACE,
  * SUBSCRIBE_NAMESPACE (NAMESPACE, NAMESPACE_DONE), SUBSCRIBE_TRACKS
@@ -64,18 +64,23 @@ import EventEmitter from './events.js';
 import {
   ALPN, MSG, MSG_NAMES, PARAM, SETUP_OPTION, REQUEST_FIRST, SESSION_ERROR,
   REQUEST_ERROR, PUBLISH_DONE, STREAM_RESET, OBJECT_STATUS, LOCATION_FILTER,
-  SUBGROUP_ID_MODE, GROUP_ORDER, PROPERTY,
+  SUBGROUP_ID_MODE, GROUP_ORDER, PROPERTY, LIMITS, FETCH_END, isMandatoryProperty,
+  parseVarint, buildVarint,
   buildMessage, parseMessage, parseStreamType, buildSubgroupHeader,
   parseSubgroupHeader, buildSubgroupObjectHeader, parseSubgroupObjectHeader,
   buildDatagram, parseDatagram, getParam, toText,
   buildFetchHeader, parseFetchHeader, buildFetchObjectHeader, parseFetchObjectHeader,
   nextFetchPrior, FETCH_RANGE, resolveLocationFilter, inLocationRange,
   rangeFiltersOf, checkRangeFilters, updateRangeFilters, rangeFiltersPass, trackFiltersPass, OBJECT_RANGE_FILTERS,
-  namespaceHasPrefix, namespacesOverlap, namespaceKey, isSessionNamespace, isDotNamespace,
+  namespaceHasPrefix, namespaceKey, isSessionNamespace, isDotNamespace,
   PARAMS_FOR, disallowedParam, TOKEN_ALIAS, buildToken, parseToken,
   getProperty, allProperties, parseImmutable, propertyListProblem,
-  parseMoqtUri, pathProblem, authorityProblem,
+  parseMoqtUri, pathProblem, authorityError,
+  U64_MAX, normU64, cmpU64, addExact, subU64,
 } from './wire.js';
+
+function minU64(a, b) { return a < b ? a : b; }
+function sub1(v) { return v === 0 ? -1 : subU64(v, 1); }
 
 
 // ═══════════════════════════════════════════════════════════════════
@@ -97,6 +102,16 @@ var DEFAULT_PRIORITY = 128;
 // endGroupsOnNewer off; otherwise one number covers them).
 var ENDED_GROUPS_KEPT = 1024;
 
+// Bounded records (see where they are used).
+var REQUEST_IDS_KEPT = 512;
+var RETIRED_ALIASES_KEPT = 512;
+
+// § Subscription Amplification / Resource Exhaustion: requests the peer
+// may hold open here unless the application says otherwise (0 = none).
+// Above any QUIC stream credit a peer normally gets, so it only stops a
+// peer that floods.
+var DEFAULT_MAX_PEER_REQUESTS = 10000;
+
 // ── Send order (§ Priorities) ──
 //
 // The binding gets ONE number per outgoing stream; higher is sent first
@@ -106,25 +121,28 @@ var ENDED_GROUPS_KEPT = 1024;
 //   control stream  >  request streams  >  data streams, and among data:
 //     1. subscriber priority   (lower number wins)       8 bits
 //     2. publisher priority    (lower number wins)       8 bits
-//     3. group order           (by the group's RANK)     26 bits
-//     4. subgroup id           (lower wins)              8 bits
+//     3. group order           (by the group's RANK)     16 bits
+//     4. subgroup id           (lower wins)              18 bits
 //
 // Group IDs themselves can be huge (wall-clock ms is a common choice),
-// so the writer ranks groups by first appearance instead: rank 0, 1, 2…
-// Ascending order sends low ranks first, descending sends high ranks
-// first. 8+8+26+8 = 50 bits, inside the safe-integer range.
+// so the writer ranks the groups it has open streams for, in Group ID
+// order: rank 1, 2, 3… (0 is the fill's). Ascending order sends low ranks
+// first, descending sends high ranks first. A group older than one already
+// open, or running out of ranks, renumbers the open ones (and re-ranks
+// their streams). 8+8+16+18 = 50 bits, inside the safe-integer range.
 var IMPLEMENTATION = 'moqt/0.0.1';   // MOQT_IMPLEMENTATION sent by default
 
 var ORDER_CONTROL = Math.pow(2, 51) + 1024;
 var ORDER_REQUEST = Math.pow(2, 51);
-var GROUP_RANK_SPAN = Math.pow(2, 26);
+var GROUP_RANK_SPAN = Math.pow(2, 16);
+var SUBGROUP_SPAN = Math.pow(2, 18);
 
 function dataSendOrder(subscriberPriority, publisherPriority, ascending, groupRank, subgroupId) {
   var pri = (255 - subscriberPriority) * 256 + (255 - publisherPriority);
   var rank = Math.min(groupRank, GROUP_RANK_SPAN - 1);
   var g = ascending ? (GROUP_RANK_SPAN - 1 - rank) : rank;
-  var sub = 255 - Math.min(subgroupId, 255);
-  return (pri * GROUP_RANK_SPAN + g) * 256 + sub;
+  var sub = SUBGROUP_SPAN - 1 - Math.min(Number(subgroupId), SUBGROUP_SPAN - 1);
+  return (pri * GROUP_RANK_SPAN + g) * SUBGROUP_SPAN + sub;
 }
 
 var now = (typeof performance !== 'undefined' && typeof performance.now === 'function')
@@ -145,14 +163,19 @@ function minTimeout(a, b) {
 //
 // Bytes of one incoming stream. Chunks are kept as the binding handed
 // them over — no joining. Parsers look at the first chunk; only when a
-// structure straddles a chunk boundary are the first two chunks merged
-// (headers are small, so this is rare and cheap). Payloads are taken
-// as a zero-copy view when they sit inside one chunk, and copied once
-// otherwise.
+// structure straddles a chunk boundary are the first two chunks merged.
+// Merging appends into a buffer of the queue's own that grows by
+// doubling, so a structure arriving in many small pieces (a long control
+// message a byte at a time, a large properties block) costs linear time,
+// not quadratic. Payloads are taken as a zero-copy view when they sit
+// inside one chunk, and copied once otherwise; bytes already handed out
+// are never written over (merging only appends past them).
 
 function ChunkQueue() {
   this.chunks = [];
   this.length = 0;
+  this._fb = null;                 // the merge buffer (capacity)
+  this._fbEnd = 0;                 // bytes of it in use
 }
 
 ChunkQueue.prototype.push = function (b) {
@@ -160,11 +183,23 @@ ChunkQueue.prototype.push = function (b) {
 };
 
 ChunkQueue.prototype.mergeFront = function () {
-  var a = this.chunks[0], b = this.chunks[1];
-  var m = new Uint8Array(a.length + b.length);
+  var a = this.chunks[0], b = this.chunks[1], fb = this._fb;
+  var need = a.length + b.length;
+  // The head ends where the merge buffer's data ends: append in place.
+  if (fb && a.buffer === fb.buffer && a.byteOffset + a.length === fb.byteOffset + this._fbEnd &&
+      this._fbEnd + b.length <= fb.length) {
+    fb.set(b, this._fbEnd);
+    this._fbEnd += b.length;
+    this.chunks.splice(0, 2, fb.subarray(this._fbEnd - need, this._fbEnd));
+    return;
+  }
+  var cap = Math.max(need * 2, 256);
+  var m = new Uint8Array(cap);
   m.set(a, 0);
   m.set(b, a.length);
-  this.chunks.splice(0, 2, m);
+  this._fb = m;
+  this._fbEnd = need;
+  this.chunks.splice(0, 2, m.subarray(0, need));
 };
 
 ChunkQueue.prototype.discard = function (n) {
@@ -282,13 +317,6 @@ function retryWire(ms) {
   return Math.floor(ms) + 1;
 }
 
-// § Redirect Structure: an empty Track Namespace and Track Name mean the
-// target of the original request (the draft leaves it open; one place).
-function redirectTarget(ns, name, orig) {
-  if (!ns.length && !name) return { namespace: orig.namespace, name: orig.name };
-  return { namespace: ns, name: name };
-}
-
 // Callbacks never run synchronously inside the call that registered them.
 function later(fn) {
   var args = Array.prototype.slice.call(arguments, 1);
@@ -305,8 +333,26 @@ function checkNamespace(ns, who) {
   if (!Array.isArray(ns) || !ns.length) throw new TypeError(who + ': namespace must be a non-empty array');
 }
 
+// § Track Naming: "Each Track Name MUST contain at least one byte."
+function checkName(name, who) {
+  if (name === undefined || name === null || name.length === 0 || (typeof name !== 'string' && !(name instanceof Uint8Array))) {
+    throw new TypeError(who + ': name must be a non-empty string or Uint8Array');
+  }
+}
+
+// The friendly pause option: `paused` (PAUSED) or its opposite `forward`
+// (draft-22's name, still taken). undefined when neither is given.
+function pausedOption(o, who) {
+  if (o.paused !== undefined && o.forward !== undefined && !!o.paused === !!o.forward) {
+    throw new TypeError(who + ': paused and forward contradict each other');
+  }
+  if (o.paused !== undefined) return !!o.paused;
+  if (o.forward !== undefined) return !o.forward;
+  return undefined;
+}
+
 // Turns the friendly subscription options into Message Parameters.
-//   forward       boolean          → FORWARD
+//   paused        boolean          → PAUSED (forward: the opposite)
 //   priority      0..255           → SUBSCRIBER_PRIORITY
 //   groupOrder    1 | 2            → GROUP_ORDER
 //   filter        LOCATION_FILTER value object
@@ -320,7 +366,8 @@ function checkNamespace(ns, who) {
 //   params        raw extra parameters, passed through
 function subscriptionParams(o) {
   var p = [];
-  if (o.forward !== undefined) p.push({ type: PARAM.FORWARD, value: o.forward ? 1 : 0 });
+  var paused = pausedOption(o, 'MoqtSession');
+  if (paused !== undefined) p.push({ type: PARAM.PAUSED, value: paused ? 1 : 0 });
   if (o.priority !== undefined) p.push({ type: PARAM.SUBSCRIBER_PRIORITY, value: o.priority });
   if (o.groupOrder !== undefined) p.push({ type: PARAM.GROUP_ORDER, value: o.groupOrder });
   if (o.filter) p.push({ type: PARAM.LOCATION_FILTER, value: o.filter });
@@ -358,6 +405,18 @@ function countRanges(filters) {
   var n = 0;
   (filters || []).forEach(function (f) { n += f.ranges.length; });
   return n;
+}
+
+// § MAX FILTER RANGES counts "all Range filter parameters for a given
+// subscription or fetch" — those inside FILL_PARAMETERS too.
+function allRangeFilters(params) {
+  var fp = getParam(params, PARAM.FILL_PARAMETERS);
+  return rangeFiltersOf(params).concat(fp !== undefined && Array.isArray(fp) ? rangeFiltersOf(fp) : []);
+}
+// The same, from the friendly options (rangeFilters, fill.rangeFilters).
+function optionRangeFilters(o) {
+  var f = o.fill && typeof o.fill === 'object' ? o.fill.rangeFilters || [] : [];
+  return (o.rangeFilters || []).concat(f);
 }
 
 // § Fill Semantics. The friendly forms:
@@ -419,15 +478,15 @@ function noteExpires(target, params) {
 // request (wire.js checks the union): PARAMS_FOR.update.* / .ok.*.
 function checkParams(params, allowed, where) {
   var t = disallowedParam(params, allowed);
-  if (t !== null) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'parameter 0x' + Number(t).toString(16) + ' is not allowed in ' + where);
+  if (t !== null) throw SessionError(SESSION_ERROR.INVALID_PARAMETER, 'parameter 0x' + Number(t).toString(16) + ' is not allowed in ' + where);
 }
 
 // Reads the same friendly view back out of received parameters (value
 // ranges are checked when parsing — wire.js).
 function describeParams(params, base) {
   var d = base || {};
-  var fwd = getParam(params, PARAM.FORWARD);
-  if (fwd !== undefined) d.forward = fwd === 1;
+  var pa = getParam(params, PARAM.PAUSED);
+  if (pa !== undefined) { d.paused = pa === 1; d.forward = !d.paused; }
   var pri = getParam(params, PARAM.SUBSCRIBER_PRIORITY);
   if (pri !== undefined) d.priority = pri;
   var go = getParam(params, PARAM.GROUP_ORDER);
@@ -449,6 +508,8 @@ function describeParams(params, base) {
   if (rt !== undefined) d.rendezvousTimeout = Number(rt);
   var ip = getParam(params, PARAM.INCLUDE_PROPERTIES);
   if (ip !== undefined) d.includeProperties = Number(ip);
+  var sti = getParam(params, PARAM.SUBSCRIBE_TRACKS_ID);
+  if (sti !== undefined) d.subscribeTracksId = sti;
   return d;
 }
 
@@ -474,6 +535,8 @@ function describeParams(params, base) {
  *                                                 registered tokens we keep (0 = no aliases).
  * @param {number} [options.maxRequestUpdates=0]   MAX_REQUEST_UPDATES: unanswered updates per
  *                                                 request stream we accept (0 = no limit).
+ * @param {number} [options.maxControlMessageSize=65535]  MAX_CONTROL_MESSAGE_SIZE: the longest control
+ *                                                 message we accept (at least 65535; sent when larger).
  * Timers (ms; 0 = none), § Session Termination codes:
  * @param {number} [options.controlMessageTimeout=10000]  the peer's SETUP, and the answer to each
  *                                                 request and update; then CONTROL_MESSAGE_TIMEOUT
@@ -542,13 +605,12 @@ export function MoqtSession(options) {
   //   requestId → { target: Track | Fetch, fill: fill request | null }
   this._fetchTargets = new Map();
   this._maxFilterRanges = options.maxFilterRanges === undefined ? 64 : options.maxFilterRanges;
-  // Namespace requests not yet ended, for PREFIX_OVERLAP and for routing
-  // PUBLISHes to our SUBSCRIBE_TRACKS; tracks the peer PUBLISHed to us
-  // (key → Track), which a SUBSCRIBE_TRACKS from it never gets back.
-  this._nsOut = [];
-  this._tracksOut = [];
-  this._nsIn = [];
-  this._tracksIn = [];
+  // Our SUBSCRIBE_TRACKS by Request ID, for the SUBSCRIBE_TRACKS_ID of the
+  // PUBLISHes they bring (every ID ever used stays known, so a PUBLISH for
+  // one already cancelled is told apart from a wrong ID); tracks the peer
+  // PUBLISHed to us (key → Track), which a SUBSCRIBE_TRACKS from it never
+  // gets back.
+  this._tracksById = new Map();
   this._peerTracks = new Map();
   // Authorization tokens: the peer's aliases (alias → token), ours
   // (AuthToken handles), and each side's cache use in bytes.
@@ -560,6 +622,11 @@ export function MoqtSession(options) {
   this._nextTokenAlias = 0;
   this._setupTokens = [];
   this._maxRequestUpdates = options.maxRequestUpdates || 0;
+  // § MAX_CONTROL_MESSAGE_SIZE: at least 65535, the default.
+  this._maxControlMessage = options.maxControlMessageSize === undefined ? LIMITS.MAX_CONTROL_MESSAGE : options.maxControlMessageSize;
+  if (!(this._maxControlMessage >= LIMITS.MAX_CONTROL_MESSAGE) || Math.floor(this._maxControlMessage) !== this._maxControlMessage) {
+    throw new TypeError('MoqtSession: maxControlMessageSize must be an integer of at least 65535');
+  }
   // Extensions (§ Extension Negotiation) we declare; those both sides
   // declared, once the peer's SETUP is here.
   this._extensions = (options.extensions || []).map(function (e) {
@@ -583,7 +650,9 @@ export function MoqtSession(options) {
   } else {
     this.uri = null;
   }
-  this._maxPeerRequests = options.maxPeerRequests || 0;
+  // § Subscription Amplification: a limit by default (0 = none).
+  this._maxPeerRequests = options.maxPeerRequests === undefined ? DEFAULT_MAX_PEER_REQUESTS : options.maxPeerRequests;
+  this._peerRequestCount = 0;        // request streams of the peer's we hold (see _overPeerRequests)
   this._peerRequestsRetry = options.maxPeerRequestsRetryAfter;
   this._unknownAliasTimeout = options.unknownAliasTimeout === undefined ? 2000 : options.unknownAliasTimeout;
   this._unknownAliasBytes = options.unknownAliasBytes === undefined ? 4 * 1024 * 1024 : options.unknownAliasBytes;
@@ -600,6 +669,17 @@ MoqtSession.prototype._filtersOverPeerLimit = function (filters) {
   if (!n || !this._peerSetup) return null;
   var max = this._peerMaxRanges();
   return n > max ? (max ? n + ' ranges exceed the peer\'s MAX_FILTER_RANGES ' + max : 'the peer accepts no range filters') : null;
+};
+
+// A request's Range Filters with those of its FILL_PARAMETERS, over our
+// MAX_FILTER_RANGES (each set alone is checked by checkRangeFilters).
+MoqtSession.prototype._rangesOverOurLimit = function (params) {
+  var n = countRanges(allRangeFilters(params));
+  return n > (this._maxFilterRanges || 0) ? n + ' ranges (with the fill\'s) exceed MAX_FILTER_RANGES ' + this._maxFilterRanges : null;
+};
+
+MoqtSession.prototype._peerMaxControlMessage = function () {
+  return this._peerSetup && this._peerSetup.maxControlMessageSize ? this._peerSetup.maxControlMessageSize : LIMITS.MAX_CONTROL_MESSAGE;
 };
 
 MoqtSession.prototype._peerMaxRanges = function () {
@@ -632,7 +712,11 @@ MoqtSession.prototype.start = function () {
     if (path === undefined) path = this._uri.path;
     if (authority === undefined) authority = this._uri.authority;
   }
-  if (path) setup.push({ type: SETUP_OPTION.PATH, value: path });
+  // § PATH: "the path-abempty portion of the URI", which may be empty — an
+  // empty PATH is still sent (never over WebTransport).
+  if (this._transport !== 'webtransport' && typeof path === 'string') {
+    setup.push({ type: SETUP_OPTION.PATH, value: path });
+  }
   if (authority) setup.push({ type: SETUP_OPTION.AUTHORITY, value: authority });
   // § MOQT IMPLEMENTATION: "SHOULD send ... unless specifically configured
   // not to" — ours by default; implementation: false sends none.
@@ -641,6 +725,9 @@ MoqtSession.prototype.start = function () {
   if (this._maxFilterRanges) setup.push({ type: SETUP_OPTION.MAX_FILTER_RANGES, value: this._maxFilterRanges });
   if (this._maxAuthTokenCache) setup.push({ type: SETUP_OPTION.MAX_AUTH_TOKEN_CACHE_SIZE, value: this._maxAuthTokenCache });
   if (this._maxRequestUpdates) setup.push({ type: SETUP_OPTION.MAX_REQUEST_UPDATES, value: this._maxRequestUpdates });
+  // § MAX_CONTROL_MESSAGE_SIZE: an odd Option Type — its value is bytes,
+  // holding the varint.
+  if (this._maxControlMessage > LIMITS.MAX_CONTROL_MESSAGE) setup.push({ type: SETUP_OPTION.MAX_CONTROL_MESSAGE_SIZE, value: buildVarint(this._maxControlMessage) });
   this._extensions.forEach(function (e) {
     setup.push({ type: e.option, value: e.value !== undefined ? e.value : (e.option % 2 ? new Uint8Array(0) : 0) });
   });
@@ -724,6 +811,7 @@ MoqtSession.prototype._teardown = function (info) {
     if (st.request) st.request._sessionClosed(info);
   }
   this._streams = {};
+  this._peerRequestCount = 0;
   this._tracksByAlias.clear();
   this._unknownAlias.forEach(function (h) { if (h.timer) clearTimeout(h.timer); });
   this._unknownAlias.clear();
@@ -749,6 +837,13 @@ MoqtSession.prototype._openLocal = function (kind, use, sendOrder) {
 
 MoqtSession.prototype._send = function (st, bytes, fin) {
   if (this._closed || st.finSent || st.resetSent) return;
+  // § Control Messages: never longer than the peer's MAX_CONTROL_MESSAGE_SIZE
+  // (65535 until its SETUP says otherwise, SETUP itself included).
+  var t = parseVarint(bytes, 0), len = t && parseVarint(bytes, t.bytesRead);
+  if (len && len.value > this._peerMaxControlMessage()) {
+    throw new Error('MoqtSession: a ' + (MSG_NAMES[t.value] || 'control message') + ' of ' + len.value +
+                    ' bytes, over the peer\'s MAX_CONTROL_MESSAGE_SIZE ' + this._peerMaxControlMessage());
+  }
   // § Priorities: request streams above all objects. A stream the peer
   // opened has had no send order yet: it gets one with its first bytes.
   if (!st.local && st.sendOrder === undefined && st.kind === 'bidi') {
@@ -807,15 +902,17 @@ MoqtSession.prototype._forget = function (st) {
   if (sendDone && recvDone) {
     if (st.authWaiting) this._authAnswered(st, true);
     clearStreamTimers(st);
+    if (st.counted) { st.counted = false; this._peerRequestCount--; }
     delete this._streams[st.sid];
     if (isRequestUse(st.use)) this._checkDrained();
   }
 };
 
 // § REQUEST_OK: Track Properties "are empty in PUBLISH_OK, REQUEST_UPDATE_OK,
-// SUBSCRIBE_NAMESPACE_OK and PUBLISH_NAMESPACE_OK" — any there closes the session.
+// SUBSCRIBE_NAMESPACE_OK and PUBLISH_NAMESPACE_OK" — any there closes the
+// session with INVALID_FIELD.
 function checkNoProperties(m, what) {
-  if (m.properties && m.properties.length) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'Track Properties in ' + what);
+  if (m.properties && m.properties.length) throw SessionError(SESSION_ERROR.INVALID_FIELD, 'Track Properties in ' + what);
 }
 
 function isRequestUse(use) { return use === 'request-out' || use === 'request-in'; }
@@ -846,11 +943,15 @@ MoqtSession.prototype._allocRequestId = function () {
   return id;
 };
 
+// § Request ID: a duplicate closes the session — detected among the last
+// REQUEST_IDS_KEPT IDs ("Receivers are not required to detect every
+// duplicate Request ID"), so the record stays bounded.
 MoqtSession.prototype._checkPeerRequestId = function (id) {
   if (typeof id !== 'number' || (id % 2) !== this._peerParity || this._seenRequestIds.has(id)) {
     throw SessionError(SESSION_ERROR.INVALID_REQUEST_ID, 'invalid or duplicate Request ID ' + id);
   }
   this._seenRequestIds.add(id);
+  if (this._seenRequestIds.size > REQUEST_IDS_KEPT) this._seenRequestIds.delete(this._seenRequestIds.values().next().value);
 };
 
 
@@ -890,9 +991,10 @@ MoqtSession.prototype.receiveStreamReset = function (sid, code) {
   clearStreamTimers(st);
   abortPartial(st, code);
   if (st === this._streams[this._controlIn]) {
-    return this._fail(SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'control stream reset'));
+    return this._fail(SessionError(SESSION_ERROR.CLOSED_CONTROL_STREAM, 'control stream reset'));
   }
   if (st.request) st.request._peerCancelled('reset', code);
+  else if (!st.local && st.kind === 'bidi') this._abandonBidi(st);
   if (st.data && st.data.fetch) this._fetchStreamReset(st, code);
   if (st.data && st.data.track) st.data.track._dataStreamEnded(st, false, code);
   this._forget(st);
@@ -903,11 +1005,23 @@ MoqtSession.prototype.receiveStopSending = function (sid, code) {
   var st = this._streams[sid];
   if (!st) return;
   if (st.sid === this._controlOut) {
-    return this._fail(SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'STOP_SENDING on control stream'));
+    return this._fail(SessionError(SESSION_ERROR.CLOSED_CONTROL_STREAM, 'STOP_SENDING on control stream'));
   }
   if (st.request) st.request._peerCancelled('stop', code);
+  else if (!st.local && st.kind === 'bidi') this._abandonBidi(st);
   if (st.writer) st.writer._dataStreamStopped(st, code);
   this._forget(st);
+};
+
+// A request stream the peer reset or stopped before its first message:
+// nothing to answer — our side closes too (§ Request Cancellation), and
+// the stream is forgotten.
+MoqtSession.prototype._abandonBidi = function (st) {
+  var i = this._waitingForSetup.indexOf(st.sid);
+  if (i >= 0) this._waitingForSetup.splice(i, 1);
+  st.q = new ChunkQueue();
+  this._reset(st, STREAM_RESET.CANCELLED);
+  this._stopSending(st, STREAM_RESET.CANCELLED);
 };
 
 /**
@@ -971,7 +1085,8 @@ MoqtSession.prototype._pump = function (st) {
         var t = st.q.peek(parseStreamType);
         if (t === null) return this._endCheck(st);
         st.use = t.kind;
-        if (t.kind !== 'control' && !this._peerSetup) return this._holdForSetup(st);
+        // § Padding: discarded — before the peer's SETUP too, never held.
+        if (t.kind !== 'control' && t.kind !== 'padding' && !this._peerSetup) return this._holdForSetup(st);
       }
     }
 
@@ -1011,10 +1126,20 @@ MoqtSession.prototype._dropLarge = function (st) {
   this._forget(st);
 };
 
+// A header (with its Object Properties) still incomplete after more than
+// maxObjectSize bytes: held no longer (§ Resource Exhaustion), whatever
+// length it declares.
+MoqtSession.prototype._headerTooLarge = function (st) {
+  return !!this._maxObjectSize && st.q.length > this._maxObjectSize && !st.finRecv;
+};
+
 MoqtSession.prototype._endCheck = function (st) {
-  // FIN with bytes left over = the stream ended mid-structure.
+  // FIN with bytes left over = the stream ended mid-structure: a data
+  // stream TRUNCATED_OBJECT, a control or request stream MALFORMED_MESSAGE.
   if (st.finRecv && st.q.length) {
-    throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'stream ended in the middle of a message');
+    var data = st.kind === 'uni' && st.use !== 'control';
+    throw SessionError(data ? SESSION_ERROR.TRUNCATED_OBJECT : SESSION_ERROR.MALFORMED_MESSAGE,
+                       'stream ended in the middle of ' + (data ? 'an object or its header' : 'a message'));
   }
 };
 
@@ -1023,14 +1148,14 @@ MoqtSession.prototype._endCheck = function (st) {
 
 MoqtSession.prototype._pumpControl = function (st) {
   if (this._controlIn === null) this._controlIn = st.sid;
-  else if (this._controlIn !== st.sid) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'second control stream');
+  else if (this._controlIn !== st.sid) throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, 'second control stream');
 
   var m;
   // While the application decides on the peer's SETUP ('setup'), what
   // follows it waits.
-  while (!this._setupPending && (m = st.q.parse(parseMessage)) !== null) {
+  while (!this._setupPending && (m = st.q.parse(parseMessage, this._maxControlMessage)) !== null) {
     if (!this._peerSetup) {
-      if (m.type !== MSG.SETUP) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'control stream must start with SETUP');
+      if (m.type !== MSG.SETUP) throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, 'control stream must start with SETUP');
       this._onSetup(m);
       continue;
     }
@@ -1038,9 +1163,11 @@ MoqtSession.prototype._pumpControl = function (st) {
       this._onGoaway(m);
       continue;
     }
-    throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' is not allowed on the control stream');
+    throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' is not allowed on the control stream');
   }
-  if (st.finRecv) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'control stream closed');
+  // § Session initialization: "If the control stream is closed, the peer
+  // MUST close the session with CLOSED_CONTROL_STREAM."
+  if (st.finRecv) throw SessionError(SESSION_ERROR.CLOSED_CONTROL_STREAM, 'control stream closed');
 };
 
 MoqtSession.prototype._onSetup = function (m) {
@@ -1053,13 +1180,23 @@ MoqtSession.prototype._onSetup = function (m) {
     else if (o.type === SETUP_OPTION.MAX_FILTER_RANGES) info.maxFilterRanges = Number(o.value);
     else if (o.type === SETUP_OPTION.MAX_AUTH_TOKEN_CACHE_SIZE) info.maxAuthTokenCacheSize = Number(o.value);
     else if (o.type === SETUP_OPTION.MAX_REQUEST_UPDATES) info.maxRequestUpdates = Number(o.value);
+    else if (o.type === SETUP_OPTION.MAX_CONTROL_MESSAGE_SIZE) {
+      // § MAX_CONTROL_MESSAGE_SIZE: "encoded as a variable-length integer
+      // and MUST be at least 65535" — inside the bytes of an odd type. One
+      // that is not exactly a varint, or smaller, is a malformed option
+      // (see README, unclear points).
+      var mv = o.value instanceof Uint8Array ? parseVarint(o.value, 0) : null;
+      if (!mv || mv.bytesRead !== o.value.length) throw SessionError(SESSION_ERROR.MALFORMED_KEY_VALUE, 'MAX_CONTROL_MESSAGE_SIZE is not one varint');
+      if (Number(mv.value) < LIMITS.MAX_CONTROL_MESSAGE) throw SessionError(SESSION_ERROR.MALFORMED_KEY_VALUE, 'MAX_CONTROL_MESSAGE_SIZE below 65535');
+      info.maxControlMessageSize = Number(mv.value);
+    }
   }
   // § AUTHORIZATION TOKEN Setup Option: the peer's tokens, resolved.
   var toks = [];
   for (var k = 0; k < m.options.length; k++) {
     if (m.options[k].type !== SETUP_OPTION.AUTHORIZATION_TOKEN) continue;
     var raw = m.options[k].value;
-    if (typeof raw === 'number' || typeof raw === 'bigint') throw SessionError(SESSION_ERROR.KEY_VALUE_FORMATTING_ERROR, 'AUTHORIZATION_TOKEN setup option is not bytes');
+    if (typeof raw === 'number' || typeof raw === 'bigint') throw SessionError(SESSION_ERROR.MALFORMED_KEY_VALUE, 'AUTHORIZATION_TOKEN setup option is not bytes');
     toks.push({ type: PARAM.AUTHORIZATION_TOKEN, value: parseToken(raw).value });
   }
   info.auth = this._resolveAuth(toks, true).tokens;
@@ -1075,8 +1212,10 @@ MoqtSession.prototype._onSetup = function (m) {
   if (this._transport === 'webtransport' && info.authority !== null) throw SessionError(SESSION_ERROR.INVALID_AUTHORITY, 'AUTHORITY over WebTransport');
   var bad = info.path !== null ? pathProblem(info.path) : null;
   if (bad) throw SessionError(SESSION_ERROR.MALFORMED_PATH, 'PATH: ' + bad);
-  bad = info.authority !== null ? authorityProblem(info.authority) : null;
-  if (bad) throw SessionError(SESSION_ERROR.MALFORMED_AUTHORITY, 'AUTHORITY: ' + bad);
+  // § AUTHORITY: what breaks RFC 3986 is MALFORMED_AUTHORITY; valid syntax
+  // that cannot be used (userinfo, a port outside 1-65535) INVALID_AUTHORITY.
+  var ae = info.authority !== null ? authorityError(info.authority) : null;
+  if (ae) throw SessionError(ae.malformed ? SESSION_ERROR.MALFORMED_AUTHORITY : SESSION_ERROR.INVALID_AUTHORITY, 'AUTHORITY: ' + ae.reason);
   if (this._setupTimer) { clearTimeout(this._setupTimer); this._setupTimer = null; }
 
   // 'setup' (info, answer): the application may look at the peer's SETUP —
@@ -1135,41 +1274,62 @@ MoqtSession.prototype.useTransport = function (kind) {
 };
 
 // The REQUEST_ERROR a reject() sends. o: { retryAfter, redirect: { uri,
-// namespace, name } }; scope 'track' or 'namespace'. What the peer would
-// have to close the session over is refused here instead.
-MoqtSession.prototype._errorMessage = function (code, reason, o, scope, what) {
-  if (o !== undefined && (o === null || typeof o !== 'object')) throw new TypeError(what + ': the third argument is { retryAfter, redirect }');
+// namespace, name }, unsupportedProperties: [type, ...] }; scope 'track'
+// or 'namespace'; orig: the request's { namespace, name }. What the peer
+// would have to close the session over is refused here instead.
+//
+// § REDIRECT Error Detail: the target is a Full Track Name (a namespace
+// for namespace requests, whose Track Name is empty). Track Names MUST
+// NOT be empty, so a track redirect always names one: the original
+// request's namespace and name stand in for what o.redirect leaves out.
+MoqtSession.prototype._errorMessage = function (code, reason, o, scope, what, orig) {
+  if (o !== undefined && (o === null || typeof o !== 'object')) throw new TypeError(what + ': the third argument is { retryAfter, redirect, unsupportedProperties }');
   o = o || {};
+  orig = orig || {};
   var m = { type: MSG.REQUEST_ERROR, errorCode: code, retryInterval: retryWire(o.retryAfter), reason: reason || '' };
   var rd = o.redirect;
   if (code === REQUEST_ERROR.REDIRECT) {
     if (!rd) throw new Error(what + ': REDIRECT needs { redirect: { uri, namespace, name } }');
     if (rd.uri && this.role === 'client') throw new Error(what + ': a client cannot redirect a server to another URI');
     if (scope === 'namespace' && rd.name) throw new Error(what + ': a namespace request is redirected without a track name');
-    m.redirect = { uri: rd.uri || '', namespace: rd.namespace || [], trackName: rd.name || '' };
+    var ns = rd.namespace !== undefined ? rd.namespace : (orig.namespace || []);
+    var name = scope === 'namespace' ? '' : (rd.name || orig.name || '');
+    if (scope !== 'namespace' && !name) throw new Error(what + ': a track redirect needs a Track Name');
+    m.redirect = { uri: rd.uri || '', namespace: ns, trackName: name };
   } else if (rd) {
     throw new Error(what + ': a redirect goes only with REQUEST_ERROR.REDIRECT');
+  }
+  if (o.unsupportedProperties !== undefined) {
+    if (code !== REQUEST_ERROR.UNSUPPORTED_EXTENSION) throw new Error(what + ': unsupportedProperties go only with REQUEST_ERROR.UNSUPPORTED_EXTENSION');
+    if (!Array.isArray(o.unsupportedProperties)) throw new TypeError(what + ': unsupportedProperties is a list of property types');
+    m.unsupportedProperties = o.unsupportedProperties;
   }
   return m;
 };
 
 // The error a received REQUEST_ERROR becomes: err.code, err.reason,
 // err.retryAfter (ms, null = do not retry), err.redirect ({ uri — null for
-// this session's — namespace, name }). orig: the request's { namespace,
-// name }; scope 'track', 'namespace' or 'update' (a REQUEST_UPDATE's answer).
+// this session's — namespace, name }), err.unsupportedProperties (types,
+// with UNSUPPORTED_EXTENSION), err.details (every Error Detail, as sent).
+// scope 'track', 'namespace' or 'update' (a REQUEST_UPDATE's answer).
 MoqtSession.prototype._requestFailed = function (m, orig, scope) {
   var err = requestError(m.errorCode, m.reason, 'request');
   err.retryAfter = m.retryInterval ? Number(m.retryInterval) - 1 : null;
+  err.details = m.details || [];
+  if (m.unsupportedProperties) err.unsupportedProperties = m.unsupportedProperties;
   if (m.errorCode !== REQUEST_ERROR.REDIRECT) return err;
   // § REDIRECT: an answer to the requests listed there, not to an update.
-  if (scope === 'update') throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'REDIRECT in answer to a REQUEST_UPDATE');
+  if (scope === 'update') throw SessionError(SESSION_ERROR.INVALID_FIELD, 'REDIRECT in answer to a REQUEST_UPDATE');
   var rd = m.redirect;
-  if (rd.uri && this.role === 'server') throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'a Redirect with a Connect URI sent to a server');
+  // § REDIRECT Error Detail: "If a server receives a REDIRECT Error Detail
+  // with a non-empty Connect URI, it MUST close the session with ROLE_VIOLATION".
+  if (rd.uri && this.role === 'server') throw SessionError(SESSION_ERROR.ROLE_VIOLATION, 'a Redirect with a Connect URI sent to a server');
   var name = toText(rd.trackName);
-  if (scope === 'namespace' && name) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'a Redirect with a Track Name for a namespace request');
-  var t = redirectTarget(textList(rd.namespace), name, orig || {});
-  err.redirect = { uri: rd.uri || null, namespace: t.namespace };
-  if (scope !== 'namespace') err.redirect.name = t.name;
+  if (scope === 'namespace' && name) throw SessionError(SESSION_ERROR.INVALID_FIELD, 'a Redirect with a Track Name for a namespace request');
+  // § Track Names: "MUST NOT be empty" — a track redirect names one.
+  if (scope !== 'namespace' && !name) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'a track Redirect with an empty Track Name');
+  err.redirect = { uri: rd.uri || null, namespace: textList(rd.namespace) };
+  if (scope !== 'namespace') err.redirect.name = name;
   return err;
 };
 
@@ -1192,7 +1352,7 @@ MoqtSession.prototype._negotiate = function (peerOptions) {
   this._heldRequests = [];
   for (var j = 0; j < held.length; j++) {
     var h = held[j];
-    var over = h.filters ? this._filtersOverPeerLimit(rangeFiltersOf(h.msg.params)) : null;
+    var over = h.filters ? this._filtersOverPeerLimit(allRangeFilters(h.msg.params)) : null;
     if (over) this._failHeld(h.st, REQUEST_ERROR.INVALID_FILTER, over);
     else this._sendRequest(h.st, h.msg, h.auth);
   }
@@ -1209,24 +1369,29 @@ MoqtSession.prototype._failHeld = function (st, code, reason) {
   this._forget(st);
 };
 
-// § Mandatory to Understand Track Properties (0x4000–0x7FFF). We
-// understand those of the extensions we implement; the peer, those of
-// extensions it negotiated. The first type in `props` not understood, or null.
-function isMandatory(t) { return t >= 0x4000 && t <= 0x7FFF; }
-MoqtSession.prototype._unknownMandatory = function (props, ours) {
-  var known = {}, list = ours ? this._extensions : (this.extensions || []);
+// § Mandatory to Understand Track Properties (0x4000–0x7FFF, grease
+// values excluded). We understand those of the extensions we implement;
+// the peer, those of extensions it negotiated. The first type in `props`
+// not understood, or null; _unknownMandatoryList gives them all (for the
+// UNSUPPORTED_PROPERTY Error Details).
+MoqtSession.prototype._unknownMandatoryList = function (props, ours) {
+  var known = {}, list = ours ? this._extensions : (this.extensions || []), out = [];
   list.forEach(function (e) { (e.trackProperties || []).forEach(function (t) { known[t] = true; }); });
   var all = allProperties(props);
   for (var i = 0; i < all.length; i++) {
     var t = Number(all[i].type);
-    if (isMandatory(t) && !known[t]) return t;
+    if (isMandatoryProperty(t) && !known[t] && out.indexOf(t) < 0) out.push(t);
   }
-  return null;
+  return out;
+};
+MoqtSession.prototype._unknownMandatory = function (props, ours) {
+  var l = this._unknownMandatoryList(props, ours);
+  return l.length ? l[0] : null;
 };
 
 MoqtSession.prototype._onGoaway = function (m) {
-  if (this._goawayReceived) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'second GOAWAY');
-  if (this.role === 'server' && m.uri) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'GOAWAY with a URI from a client');
+  if (this._goawayReceived) throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, 'second GOAWAY');
+  if (this.role === 'server' && m.uri) throw SessionError(SESSION_ERROR.ROLE_VIOLATION, 'GOAWAY with a URI from a client');
   this._goawayReceived = { uri: m.uri || null, timeout: Number(m.timeout) };
   this._ee.emit('goaway', this._goawayReceived);
   this._checkDrained();
@@ -1237,11 +1402,11 @@ MoqtSession.prototype._onGoaway = function (m) {
 
 MoqtSession.prototype._pumpRequestIn = function (st) {
   var m;
-  while (!st.resetRecv && (m = st.q.parse(parseMessage)) !== null) {
+  while (!st.resetRecv && (m = st.q.parse(parseMessage, this._maxControlMessage)) !== null) {
     this._received(st, m);
     if (!st.request) {
       if (!REQUEST_FIRST[m.type]) {
-        throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' cannot open a request stream');
+        throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' cannot open a request stream');
       }
       this._checkPeerRequestId(m.requestId);
       if (this._overPeerRequests(st)) this._rejectLoad(st, m);
@@ -1255,9 +1420,13 @@ MoqtSession.prototype._pumpRequestIn = function (st) {
       else if (m.type === MSG.PUBLISH_NAMESPACE || m.type === MSG.SUBSCRIBE_NAMESPACE ||
                m.type === MSG.SUBSCRIBE_TRACKS) this._onNamespaceRequest(st, m);
       else this._rejectUnsupported(st, m);
+      if (st.request && !st.counted && this._streams[st.sid] === st) { st.counted = true; this._peerRequestCount++; }
       continue;
     }
-    if (m.type === MSG.GOAWAY) { this._requestGoaway(st, m); continue; }
+    // § GOAWAY: "Only the receiver of a request can send GOAWAY on its
+    // request stream. If the receiver of a request receives a GOAWAY on
+    // that request stream, it MUST close the session with a PROTOCOL_VIOLATION."
+    if (m.type === MSG.GOAWAY) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'GOAWAY from the sender of the request');
     st.request._onMessage(m);
   }
   this._endCheck(st);
@@ -1269,8 +1438,8 @@ MoqtSession.prototype._pumpRequestIn = function (st) {
 // object hears 'goaway' ({ uri — null for this session's — timeout }); a
 // TRACK_STATUS has nothing to migrate and takes it silently.
 MoqtSession.prototype._requestGoaway = function (st, m) {
-  if (st.goawayRecv) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'second GOAWAY on a request stream');
-  if (this.role === 'server' && m.uri) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'GOAWAY with a URI from a client');
+  if (st.goawayRecv) throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, 'second GOAWAY on a request stream');
+  if (this.role === 'server' && m.uri) throw SessionError(SESSION_ERROR.ROLE_VIOLATION, 'GOAWAY with a URI from a client');
   st.goawayRecv = true;
   var info = { uri: m.uri || null, timeout: Number(m.timeout) };
   if (st.request && st.request._ee && !st.request._closed) st.request._ee.emit('goaway', info);
@@ -1310,14 +1479,9 @@ MoqtSession.prototype._rejectUnsupported = function (st, m, code, reason, retryA
 // § Subscription Amplification / State maintenance: at maxPeerRequests
 // open requests from the peer, a new one is refused with EXCESSIVE_LOAD
 // before the application sees it.
+// Counted as they open and are forgotten, so the check costs nothing.
 MoqtSession.prototype._overPeerRequests = function (st) {
-  if (!this._maxPeerRequests) return false;
-  var n = 0, streams = this._streams;
-  Object.keys(streams).forEach(function (sid) {
-    var x = streams[sid];
-    if (x.use === 'request-in' && x.request) n++;          // the new one has no request yet
-  });
-  return n >= this._maxPeerRequests;
+  return !!this._maxPeerRequests && this._peerRequestCount >= this._maxPeerRequests;   // the new one is not counted yet
 };
 MoqtSession.prototype._rejectLoad = function (st, m) {
   if (m.type === MSG.PUBLISH) this._retireAlias(m.trackAlias);
@@ -1328,7 +1492,7 @@ MoqtSession.prototype._rejectLoad = function (st, m) {
 // to a message of ours releases its tokens; a request or an update gets
 // its tokens resolved (m.auth), or m.authError when they fail it.
 var ANSWERS = {};
-[MSG.SUBSCRIBE_OK, MSG.FETCH_OK, MSG.REQUEST_OK, MSG.REQUEST_ERROR].forEach(function (t) { ANSWERS[t] = true; });
+[MSG.SUBSCRIBE_OK, MSG.REQUEST_OK, MSG.REQUEST_ERROR].forEach(function (t) { ANSWERS[t] = true; });
 
 MoqtSession.prototype._received = function (st, m) {
   if (ANSWERS[m.type]) { this._authAnswered(st, false); this._answered(st); return; }
@@ -1365,7 +1529,7 @@ function reservedNamespace(ns) {
 // Responses on streams we opened (our SUBSCRIBE / PUBLISH).
 MoqtSession.prototype._pumpLocalBidi = function (st) {
   var m;
-  while (!st.resetRecv && (m = st.q.parse(parseMessage)) !== null) {
+  while (!st.resetRecv && (m = st.q.parse(parseMessage, this._maxControlMessage)) !== null) {
     this._received(st, m);
     if (m.type === MSG.GOAWAY) { this._requestGoaway(st, m); continue; }
     st.request._onMessage(m);
@@ -1386,7 +1550,8 @@ MoqtSession.prototype._pumpLocalBidi = function (st) {
  * @param {object} o
  *   namespace  [string|Uint8Array, ...]    required
  *   name       string|Uint8Array           required
- *   forward    boolean                     default true (spec default)
+ *   paused     boolean                     PAUSED (default false); or
+ *   forward    boolean                     its opposite (default true)
  *   priority   0..255                      SUBSCRIBER_PRIORITY (default 128)
  *   groupOrder 1 asc | 2 desc
  *   filter     LOCATION_FILTER value       e.g. { filterType: LOCATION_FILTER.NEXT_OBJECT }
@@ -1422,7 +1587,7 @@ MoqtSession.prototype.subscribe = function (o, cb) {
     later(cb, requestError(REQUEST_ERROR.GOING_AWAY, 'peer sent GOAWAY'));
     return track;
   }
-  var tooMany = this._filtersOverPeerLimit(o.rangeFilters);
+  var tooMany = this._filtersOverPeerLimit(optionRangeFilters(o));
   if (tooMany) { later(cb, requestError(REQUEST_ERROR.INVALID_FILTER, tooMany)); return track; }
   var hasFill = o.fill !== undefined && o.fill !== null && o.fill !== false;
   var relativeFill = o.fill === true || typeof o.fill === 'number' || (hasFill && o.fill.groups !== undefined);
@@ -1461,6 +1626,7 @@ MoqtSession.prototype._onSubscribe = function (st, m) {
     requestId: m.requestId, auth: m.auth,
     namespace: textList(m.namespace),
     name: toText(m.trackName),
+    paused: false,
     forward: true,
     priority: DEFAULT_PRIORITY,
     rendezvousTimeout: 0,
@@ -1481,7 +1647,8 @@ MoqtSession.prototype._onSubscribe = function (st, m) {
   // § Range Filters: over MAX_FILTER_RANGES, repeated, or malformed →
   // INVALID_FILTER, before the application sees the request.
   var bad = checkRangeFilters(req.rangeFilters, this._maxFilterRanges, OBJECT_RANGE_FILTERS) ||
-            (req.fill ? checkRangeFilters(req.fill.rangeFilters, this._maxFilterRanges, OBJECT_RANGE_FILTERS) : null);
+            (req.fill ? checkRangeFilters(req.fill.rangeFilters, this._maxFilterRanges, OBJECT_RANGE_FILTERS) : null) ||
+            this._rangesOverOurLimit(m.params);
   if (bad) {
     writer._answered = true;
     writer._closed = true;
@@ -1514,8 +1681,10 @@ function exposeRequest(target, req) {
  * @param {object} o
  *   namespace, name   required
  *   filter            LOCATION_FILTER value (default: the whole track up
- *                     to Largest Object)
- *   groupOrder        GROUP_ORDER.* (default: the publisher's)
+ *                     to Largest Object). Not RELATIVE_START_GROUP or
+ *                     NEXT_OBJECT: § Fetch — a relative filter is refused
+ *                     with INVALID_RANGE.
+ *   groupOrder        GROUP_ORDER.* (default Ascending: § GROUP_ORDER)
  *   priority          SUBSCRIBER_PRIORITY
  *   timeout           FILL_TIMEOUT (ms) — how long a relay may wait upstream
  *   rangeFilters      as for subscribe()
@@ -1524,7 +1693,7 @@ function exposeRequest(target, req) {
  *   params            extra raw parameters
  * @param {function(Error|null, Fetch)} cb  on FETCH_OK / REQUEST_ERROR.
  *   Objects can arrive before it (the draft allows the publisher to
- *   start before it knows the End Location).
+ *   start before it sends FETCH_OK).
  * @returns {Fetch}  'object', 'range', 'end' (all delivered), 'error', 'close'
  */
 MoqtSession.prototype.fetch = function (o, cb) {
@@ -1536,8 +1705,12 @@ MoqtSession.prototype.fetch = function (o, cb) {
   f._partial = !!o.partialObjects;
   if (this._closed) { later(cb, SessionError(SESSION_ERROR.NO_ERROR, 'session is closed')); return f; }
   if (this._goawayReceived) { later(cb, requestError(REQUEST_ERROR.GOING_AWAY, 'peer sent GOAWAY')); return f; }
-  var tooMany = this._filtersOverPeerLimit(o.rangeFilters);
+  var tooMany = this._filtersOverPeerLimit(optionRangeFilters(o));
   if (tooMany) { later(cb, requestError(REQUEST_ERROR.INVALID_FILTER, tooMany)); return f; }
+  if (relativeFilter(o.filter)) {
+    later(cb, requestError(REQUEST_ERROR.INVALID_RANGE, 'a FETCH cannot use a relative Location filter'));
+    return f;
+  }
   var st = this._openLocal('bidi', 'request-out', ORDER_REQUEST + 255 - (o.priority === undefined ? DEFAULT_PRIORITY : o.priority));
   st.request = f;
   f._stream = st;
@@ -1558,6 +1731,12 @@ MoqtSession.prototype.fetch = function (o, cb) {
   return f;
 };
 
+// § Location Filter: relative to Largest Object — Relative Start (0x01),
+// and Next Object (0x05), whose start is the Next Object.
+function relativeFilter(f) {
+  return !!f && (f.filterType === LOCATION_FILTER.RELATIVE_START_GROUP || f.filterType === LOCATION_FILTER.NEXT_OBJECT);
+}
+
 // FETCH from the peer: we hold the objects. The application gets a
 // FetchRequest (below) — the request, its answer and its data stream.
 MoqtSession.prototype._onFetch = function (st, m) {
@@ -1573,6 +1752,12 @@ MoqtSession.prototype._onFetch = function (st, m) {
   st.request = fr;
 
   var bad = checkRangeFilters(req.rangeFilters, this._maxFilterRanges, OBJECT_RANGE_FILTERS);
+  // § Fetch: "If the Location filter is relative, the publisher MUST
+  // return REQUEST_ERROR with error code INVALID_RANGE."
+  if (relativeFilter(req.filter)) {
+    fr.reject(REQUEST_ERROR.INVALID_RANGE, 'a relative Location filter in FETCH');
+    return;
+  }
   if (bad || this._ee.listenerCount('fetch') === 0) {
     fr.reject(bad ? REQUEST_ERROR.INVALID_FILTER : REQUEST_ERROR.NOT_SUPPORTED, bad || 'FETCH is not served here');
     return;
@@ -1602,12 +1787,22 @@ MoqtSession.prototype.trackStatus = function (o, cb) {
     _onMessage: function (m) {
       if (m.type === MSG.REQUEST_OK) {
         checkParams(m.params, PARAMS_FOR.ok.trackStatus, 'TRACK_STATUS_OK');
+        var badProps = propertyListProblem(m.properties, 'track');
+        if (badProps) return answer(requestError(REQUEST_ERROR.MALFORMED_TRACK, 'malformed track: Track Properties: ' + badProps));
+        // § Mandatory to Understand Track Properties: one we do not
+        // understand means the track is not processed — an error here.
+        var unk = self._unknownMandatoryList(m.properties, true);
+        if (unk.length) {
+          var e = requestError(REQUEST_ERROR.UNSUPPORTED_EXTENSION, 'mandatory track property 0x' + unk[0].toString(16));
+          e.unsupportedProperties = unk;
+          return answer(e);
+        }
         var info = describeParams(m.params, { properties: m.properties, params: m.params, largest: null });
         answer(null, info);
       } else if (m.type === MSG.REQUEST_ERROR) {
         answer(self._requestFailed(m, o, 'track'));
       } else {
-        throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' in answer to TRACK_STATUS');
+        throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' in answer to TRACK_STATUS');
       }
     },
     _peerFin: function () {
@@ -1623,8 +1818,11 @@ MoqtSession.prototype.trackStatus = function (o, cb) {
 
 // TRACK_STATUS from the peer. The application gets the request object:
 //   ts.namespace, ts.name, ts.params
-//   ts.accept({ largest, properties })   what SUBSCRIBE_OK would say
-//   ts.reject(code, reason)              default DOES_NOT_EXIST
+//   ts.accept({ largest, properties, expires })   what SUBSCRIBE_OK would
+//                                        say; a Mandatory Track Property the
+//                                        peer does not support → rejected
+//                                        with UNSUPPORTED_EXTENSION instead
+//   ts.reject(code, reason, o)           default DOES_NOT_EXIST
 //   'cancel' (code)                      the peer gave up (also before the answer)
 // The stream is closed with a FIN after the answer (§ TRACK_STATUS).
 MoqtSession.prototype._onTrackStatus = function (st, m) {
@@ -1658,9 +1856,19 @@ TrackStatusRequest.prototype._checkAnswer = function (what) {
   this._closed = true;
 };
 TrackStatusRequest.prototype.accept = function (o) {
-  this._checkAnswer('accept');
   o = o || {};
+  var badProps = propertyListProblem(o.properties || [], 'track');
+  if (badProps) throw new Error('TrackStatusRequest.accept(): Track Properties: ' + badProps);
+  // § Mandatory to Understand Track Properties: "For TRACK_STATUS: respond
+  // with TRACK_STATUS_ERROR with error code UNSUPPORTED_EXTENSION" (SHOULD).
+  var notUnderstood = this._session._unknownMandatoryList(o.properties, false);
+  if (notUnderstood.length) {
+    return this.reject(REQUEST_ERROR.UNSUPPORTED_EXTENSION, 'the peer does not support track property 0x' + notUnderstood[0].toString(16),
+                       { unsupportedProperties: notUnderstood });
+  }
+  this._checkAnswer('accept');
   var params = [];
+  if (o.expires !== undefined) params.push({ type: PARAM.EXPIRES, value: o.expires });
   if (o.largest) params.push({ type: PARAM.LARGEST_OBJECT, value: o.largest });
   this._session._send(this._st, buildMessage({ type: MSG.REQUEST_OK, params: params,
     properties: this.includeProperties === 0 ? [] : (o.properties || []) }), true);
@@ -1668,12 +1876,12 @@ TrackStatusRequest.prototype.accept = function (o) {
 };
 TrackStatusRequest.prototype.reject = function (code, reason, o) {
   this._checkAnswer('reject');
-  var m = this._session._errorMessage(code === undefined ? REQUEST_ERROR.DOES_NOT_EXIST : code, reason, o, 'track', 'TrackStatusRequest.reject()');
+  var m = this._session._errorMessage(code === undefined ? REQUEST_ERROR.DOES_NOT_EXIST : code, reason, o, 'track', 'TrackStatusRequest.reject()', this);
   this._session._send(this._st, buildMessage(m), true);
   this._session._forget(this._st);
 };
 TrackStatusRequest.prototype._onMessage = function (msg) {
-  throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[msg.type] + ' after TRACK_STATUS (no updates allowed)');
+  throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[msg.type] + ' after TRACK_STATUS (no updates allowed)');
 };
 TrackStatusRequest.prototype._peerFin = function () {};
 TrackStatusRequest.prototype._peerCancelled = function (how, code) {
@@ -1898,7 +2106,13 @@ MoqtSession.prototype._resolveAuth = function (params, setup) {
         break;
       case TOKEN_ALIAS.USE_ALIAS:
       case TOKEN_ALIAS.DELETE: {
-        if (setup) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'token DELETE / USE_ALIAS in SETUP');
+        // § AUTHORIZATION TOKEN Setup Option: a server receiving DELETE or
+        // USE_ALIAS in SETUP closes with ROLE_VIOLATION. A client can have
+        // no alias registered yet: UNKNOWN_AUTH_TOKEN_ALIAS.
+        if (setup) {
+          throw SessionError(this.role === 'server' ? SESSION_ERROR.ROLE_VIOLATION : SESSION_ERROR.UNKNOWN_AUTH_TOKEN_ALIAS,
+                             'token DELETE / USE_ALIAS in SETUP');
+        }
         var known = this._peerTokens.get(tok.alias);
         if (!known) { error = REQUEST_ERROR.MALFORMED_AUTH_TOKEN; reason = 'unknown token alias ' + tok.alias; break; }
         if (tok.aliasType === TOKEN_ALIAS.USE_ALIAS) { tokens.push({ type: known.type, value: known.value }); break; }
@@ -1933,7 +2147,7 @@ MoqtSession.prototype._sendRequest = function (st, msg, auth) {
   // § MAX FILTER RANGES: "the default value is 0, so if not specified, the
   // peer MUST NOT send any such filter parameters" — a request with Range
   // Filters waits for the peer's SETUP, then goes or fails (INVALID_FILTER).
-  if (!this._peerSetup && msg.type !== MSG.REQUEST_UPDATE && countRanges(rangeFiltersOf(msg.params))) {
+  if (!this._peerSetup && msg.type !== MSG.REQUEST_UPDATE && countRanges(allRangeFilters(msg.params))) {
     this._heldRequests.push({ st: st, msg: msg, auth: auth, filters: true });
     return;
   }
@@ -1978,6 +2192,7 @@ MoqtSession.prototype._answered = function (st) {
 
 function clearStreamTimers(st) {
   if (st.answerTimer) { clearTimeout(st.answerTimer); st.answerTimer = null; }
+  if (st.expiryTimer) { clearTimeout(st.expiryTimer); st.expiryTimer = null; }
   if (st.dataTimer) { clearTimeout(st.dataTimer); st.dataTimer = null; }
   if (st.idleTimer) { clearTimeout(st.idleTimer); st.idleTimer = null; }
 }
@@ -1988,32 +2203,60 @@ function clearStreamTimers(st) {
 // idleSubgroupTimeout stops that stream (the draft allows STOP_SENDING
 // there, and the session goes on). A fetch stream waiting for its
 // response is not the peer's delay.
+//
+// Called on every arrival (each chunk from the transport): it only moves
+// the due time (st.dataDue / st.idleDue). A timer already armed for the
+// same state stays; when it fires before the due time it is armed again
+// for what is left. One timer per timeout period, not one per chunk.
 MoqtSession.prototype._dataTimers = function (st) {
-  if (st.dataTimer) { clearTimeout(st.dataTimer); st.dataTimer = null; }
-  if (st.idleTimer) { clearTimeout(st.idleTimer); st.idleTimer = null; }
-  if (this._closed || st.local || st.kind !== 'uni' || st.finRecv || st.resetRecv || st.stopSent || !this._streams[st.sid]) return;
-  if (st.use !== null && st.use !== 'subgroup' && st.use !== 'fetch') return;
-  if (this._waitingForSetup.indexOf(st.sid) >= 0) return;
+  var which = this._dataTimerState(st);     // 'mid' | 'idle' | null
+  if (which !== 'mid' && st.dataTimer) { clearTimeout(st.dataTimer); st.dataTimer = null; }
+  if (which !== 'idle' && st.idleTimer) { clearTimeout(st.idleTimer); st.idleTimer = null; }
+  if (which === 'mid') {
+    st.dataDue = now() + this._dataTimeout;
+    if (!st.dataTimer) this._armDataTimer(st, this._dataTimeout);
+  } else if (which === 'idle') {
+    st.idleDue = now() + this._idleTimeout;
+    if (!st.idleTimer) this._armIdleTimer(st, this._idleTimeout);
+  }
+};
+
+// Which of the two timeouts applies to `st` now, if any.
+MoqtSession.prototype._dataTimerState = function (st) {
+  if (this._closed || st.local || st.kind !== 'uni' || st.finRecv || st.resetRecv || st.stopSent || !this._streams[st.sid]) return null;
+  if (st.use !== null && st.use !== 'subgroup' && st.use !== 'fetch') return null;
+  if (this._waitingForSetup.length && this._waitingForSetup.indexOf(st.sid) >= 0) return null;
   var d = st.data, mid;
   if (st.use === null || !d) mid = true;
-  else if (d.fetch && d.track && d.track._fetchReady && !d.track._fetchReady(d.entry)) return;
+  else if (d.fetch && d.track && d.track._fetchReady && !d.track._fetchReady(d.entry)) return null;
   else mid = !!d.pending || st.q.length > 0;
+  if (mid) return this._dataTimeout ? 'mid' : null;
+  return st.use === 'subgroup' && this._idleTimeout ? 'idle' : null;
+};
+
+MoqtSession.prototype._armDataTimer = function (st, ms) {
   var self = this;
-  if (mid && this._dataTimeout) {
-    st.dataTimer = setTimeout(function () {
-      st.dataTimer = null;
-      if (self._closed || st.finRecv || st.resetRecv || st.stopSent) return;
-      self._fail(SessionError(SESSION_ERROR.DATA_STREAM_TIMEOUT, 'a data stream stalled in the middle of ' + (d ? 'an object' : 'its header')));
-    }, this._dataTimeout);
-  } else if (!mid && st.use === 'subgroup' && this._idleTimeout) {
-    st.idleTimer = setTimeout(function () {
-      st.idleTimer = null;
-      if (self._closed || st.finRecv || st.resetRecv || st.stopSent) return;
-      self._stopSending(st, STREAM_RESET.CANCELLED);
-      if (d.track) d.track._dataStreamEnded(st, false, STREAM_RESET.CANCELLED);
-      self._forget(st);
-    }, this._idleTimeout);
-  }
+  st.dataTimer = setTimeout(function () {
+    st.dataTimer = null;
+    if (self._closed || st.finRecv || st.resetRecv || st.stopSent) return;
+    var left = st.dataDue - now();
+    if (left > 0) { self._armDataTimer(st, Math.ceil(left)); return; }   // data came since: not stalled yet
+    self._fail(SessionError(SESSION_ERROR.DATA_STREAM_TIMEOUT, 'a data stream stalled in the middle of ' + (st.data ? 'an object' : 'its header')));
+  }, ms);
+};
+
+MoqtSession.prototype._armIdleTimer = function (st, ms) {
+  var self = this;
+  st.idleTimer = setTimeout(function () {
+    st.idleTimer = null;
+    if (self._closed || st.finRecv || st.resetRecv || st.stopSent) return;
+    var left = st.idleDue - now();
+    if (left > 0) { self._armIdleTimer(st, Math.ceil(left)); return; }
+    var d = st.data;
+    self._stopSending(st, STREAM_RESET.CANCELLED);
+    if (d && d.track) d.track._dataStreamEnded(st, false, STREAM_RESET.CANCELLED);
+    self._forget(st);
+  }, ms);
 };
 
 // § MAX_REQUEST_UPDATES, our side: a peer that pipelines more updates
@@ -2055,10 +2298,10 @@ MoqtSession.prototype._holdUpdate = function (held, m) {
 // A FIN from the requester is not a cancellation (it may FIN right after
 // the request when it will not update it).
 //
-// PREFIX_OVERLAP (§ Subscribing to Namespaces): within a session, two
-// SUBSCRIBE_NAMESPACEs — or two SUBSCRIBE_TRACKSs — may not have prefixes
-// where one is a prefix of the other. Checked both when we receive one
-// (against those not yet ended, answered or not) and before we send one.
+// Overlapping prefixes are allowed (draft-23 dropped PREFIX_OVERLAP): two
+// SUBSCRIBE_NAMESPACEs, or two SUBSCRIBE_TRACKSs, may cover the same
+// namespaces. A PUBLISH that a SUBSCRIBE_TRACKS brings names it by
+// SUBSCRIBE_TRACKS_ID; a track matching several gets one PUBLISH each.
 
 /**
  * Advertise a namespace prefix (PUBLISH_NAMESPACE).
@@ -2087,11 +2330,6 @@ MoqtSession.prototype.subscribeNamespace = function (o, cb) {
   checkPrefix(o, 'MoqtSession.subscribeNamespace');
   var w = new NamespaceWatch(this, o);
   w._options = o;
-  if (w._overlapping(this._nsOut)) {
-    w._failEarly(cb, requestError(REQUEST_ERROR.PREFIX_OVERLAP, 'overlaps a SUBSCRIBE_NAMESPACE of this session'));
-    return w;
-  }
-  this._nsOut.push(w);
   w._start(MSG.SUBSCRIBE_NAMESPACE, o.params || [], cb);
   return w;
 };
@@ -2100,9 +2338,12 @@ MoqtSession.prototype.subscribeNamespace = function (o, cb) {
  * Subscribe to every track under a prefix (SUBSCRIBE_TRACKS). [] = all.
  * The subscription options become each resulting subscription's initial
  * parameters (§ Parameters on SUBSCRIBE_TRACKS):
- *   forward, priority, groupOrder, filter, fill, objectDeliveryTimeout,
- *   subgroupDeliveryTimeout, rangeFilters (object filters, and
- *   TRACK_PROPERTY_FILTER to pick tracks), includeProperties, params.
+ *   paused (or forward), priority, groupOrder, filter, fill,
+ *   objectDeliveryTimeout, subgroupDeliveryTimeout, rangeFilters (object
+ *   filters, and TRACK_PROPERTY_FILTER to pick tracks),
+ *   includeProperties, params. AUTHORIZATION_TOKEN and
+ *   TRACK_PROPERTY_FILTER apply to the SUBSCRIBE_TRACKS itself.
+ * RENDEZVOUS_TIMEOUT and NEW_GROUP_REQUEST cannot appear here.
  * A relative fill without a filter starts the subscriptions at the Next
  * Object, as subscribe() does.
  * cb(err, watch) on the answer.
@@ -2114,11 +2355,10 @@ MoqtSession.prototype.subscribeTracks = function (o, cb) {
   checkPrefix(o, 'MoqtSession.subscribeTracks');
   var w = new TracksWatch(this, o);
   w._options = o;
-  var tooMany = this._filtersOverPeerLimit(o.rangeFilters);
+  var tooMany = this._filtersOverPeerLimit(optionRangeFilters(o));
   if (tooMany) { w._failEarly(cb, requestError(REQUEST_ERROR.INVALID_FILTER, tooMany)); return w; }
-  if (w._overlapping(this._tracksOut)) {
-    w._failEarly(cb, requestError(REQUEST_ERROR.PREFIX_OVERLAP, 'overlaps a SUBSCRIBE_TRACKS of this session'));
-    return w;
+  if (o.rendezvousTimeout !== undefined || (o.newGroup !== undefined && o.newGroup !== false) || o.newGroupRequest !== undefined) {
+    throw new TypeError('MoqtSession.subscribeTracks: rendezvousTimeout and newGroup apply to a single SUBSCRIBE');
   }
   var hasFill = o.fill !== undefined && o.fill !== null && o.fill !== false;
   var relativeFill = o.fill === true || typeof o.fill === 'number' || (hasFill && o.fill.groups !== undefined);
@@ -2128,8 +2368,11 @@ MoqtSession.prototype.subscribeTracks = function (o, cb) {
   w._fill = hasFill ? normalizeFill(o.fill, w._rangeFilters) : null;
   w._groupOrder = o.groupOrder;
   var params = subscriptionParams(o);
-  this._tracksOut.push(w);
   w._start(MSG.SUBSCRIBE_TRACKS, params, cb);
+  // Every SUBSCRIBE_TRACKS we sent, by Request ID, for the PUBLISHes that
+  // name it in SUBSCRIBE_TRACKS_ID — even after it ends (§ Subscribing to
+  // Tracks by Prefix: an original publisher may go on publishing).
+  if (w._requestId !== null) this._tracksById.set(w._requestId, w);
   return w;
 };
 
@@ -2138,13 +2381,16 @@ function checkPrefix(o, who) {
   if (o.namespace.length > 32) throw new TypeError(who + ': a namespace has at most 32 fields');
 }
 
-// The active SUBSCRIBE_TRACKS of ours whose prefix covers a namespace.
-MoqtSession.prototype._tracksWatchFor = function (namespace) {
-  for (var i = 0; i < this._tracksOut.length; i++) {
-    var w = this._tracksOut[i];
-    if (!w._closed && namespaceHasPrefix(namespace, w.namespace)) return w;
-  }
-  return null;
+// The SUBSCRIBE_TRACKS of ours a PUBLISH names in SUBSCRIBE_TRACKS_ID:
+// undefined when the PUBLISH carries none; INVALID_FIELD when the ID is
+// not one of our SUBSCRIBE_TRACKS (see README, unclear points).
+MoqtSession.prototype._tracksWatchFor = function (params) {
+  var id = null;
+  for (var i = 0; i < (params || []).length; i++) if (params[i].type === PARAM.SUBSCRIBE_TRACKS_ID) id = Number(params[i].value);
+  if (id === null) return undefined;
+  var w = this._tracksById.get(id);
+  if (!w) throw SessionError(SESSION_ERROR.INVALID_FIELD, 'SUBSCRIBE_TRACKS_ID ' + id + ' names no SUBSCRIBE_TRACKS of ours');
+  return w;
 };
 
 // Did the peer publish this track to us (PUBLISH) in this session? Such a
@@ -2179,13 +2425,6 @@ function OutgoingRequest(session, o) {
 OutgoingRequest.prototype.on = function (event, fn) { this._ee.on(event, fn); return this; };
 OutgoingRequest.prototype.off = function (event, fn) { this._ee.off(event, fn); return this; };
 Object.defineProperty(OutgoingRequest.prototype, 'closed', { get: function () { return this._closed; } });
-
-OutgoingRequest.prototype._overlapping = function (list) {
-  for (var i = 0; i < list.length; i++) {
-    if (!list[i]._closed && namespacesOverlap(list[i].namespace, this.namespace)) return true;
-  }
-  return false;
-};
 
 OutgoingRequest.prototype._failEarly = function (cb, err) {
   this._closed = true;
@@ -2224,21 +2463,25 @@ OutgoingRequest.prototype._onMessage = function (m) {
       return;
     }
     if (m.type === MSG.REQUEST_ERROR) {
+      var err = this._session._requestFailed(m, { namespace: this.namespace }, 'namespace');   // may throw: the callback stays
       this._answered = true;
       this._closed = true;
       this._session._fin(this._stream);
       this._onEnd();
-      this._answer(this._session._requestFailed(m, { namespace: this.namespace }, 'namespace'));
+      this._answer(err);
       return;
     }
-    throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' before the answer to ' + this._what);
+    throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' before the answer to ' + this._what);
   }
   if (m.type === MSG.REQUEST_OK || m.type === MSG.REQUEST_ERROR) {
+    if (!this._updates.length) throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, 'unexpected ' + MSG_NAMES[m.type]);
+    var uerr = null;
+    if (m.type === MSG.REQUEST_OK) { checkParams(m.params, PARAMS_FOR.ok.update, 'REQUEST_UPDATE OK'); checkNoProperties(m, 'REQUEST_UPDATE OK'); }
+    else uerr = this._session._requestFailed(m, null, 'update');
     var u = this._updates.shift();
-    if (!u) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'unexpected ' + MSG_NAMES[m.type]);
-    if (m.type === MSG.REQUEST_OK) { checkParams(m.params, PARAMS_FOR.ok.update, 'REQUEST_UPDATE OK'); checkNoProperties(m, 'REQUEST_UPDATE OK'); noteExpires(this, m.params); }
+    if (m.type === MSG.REQUEST_OK) noteExpires(this, m.params);
     if (m.type === MSG.REQUEST_OK && u.apply) u.apply(m);
-    if (u.cb) u.cb(m.type === MSG.REQUEST_OK ? null : this._session._requestFailed(m, null, 'update'));
+    if (u.cb) u.cb(uerr);
     return;
   }
   if (this._closed) return;
@@ -2247,7 +2490,7 @@ OutgoingRequest.prototype._onMessage = function (m) {
 
 // Messages after the answer, per request type.
 OutgoingRequest.prototype._onEvent = function (m) {
-  throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' is not valid on ' + this._what);
+  throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' is not valid on ' + this._what);
 };
 
 // REQUEST_UPDATE; `apply` runs on its REQUEST_OK (messages after the OK
@@ -2386,31 +2629,29 @@ NamespaceWatch.prototype._onEvent = function (m) {
   var ns = this.namespace.concat(textList(m.namespace));
   var key = namespaceKey(ns);
   if (m.type === MSG.NAMESPACE) {
-    if (this._active.has(key)) return;                   // already known
+    // § NAMESPACE: "When Parameters of a NAMESPACE change, the NAMESPACE
+    // message is sent again with the updated Parameters." A repeat is
+    // 'namespaceUpdate' (ns, params).
+    var params = m.params || [];
+    if (this._active.has(key)) { this._ee.emit('namespaceUpdate', ns, params); return; }
     this._active.set(key, ns);
-    this._ee.emit('namespace', ns);
+    this._ee.emit('namespace', ns, params);
     return;
   }
   // § Subscribing to Namespaces: NAMESPACE_DONE before its NAMESPACE.
-  if (!this._active.has(key)) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'NAMESPACE_DONE for a namespace never announced');
+  if (!this._active.has(key)) throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, 'NAMESPACE_DONE for a namespace never announced');
   this._active.delete(key);
   this._ee.emit('done', ns);
 };
 
 /**
  * Change the prefix (TRACK_NAMESPACE_PREFIX). cb(err). Once accepted,
- * namespaces that no longer match get 'done' (the draft has no message
- * that could say so); those that still match stay.
+ * namespaces that no longer match get 'done' (§ TRACK_NAMESPACE_PREFIX:
+ * the update implies a NAMESPACE_DONE for them); those that still match stay.
  */
 NamespaceWatch.prototype.update = function (o, cb) {
   var self = this;
   if (!o || !Array.isArray(o.namespace)) throw new TypeError('NamespaceWatch.update: namespace required');
-  var others = this._session._nsOut.filter(function (w) { return w !== self; });
-  var probe = { namespace: o.namespace, _overlapping: OutgoingRequest.prototype._overlapping };
-  if (probe._overlapping(others)) {
-    if (cb) later(cb, requestError(REQUEST_ERROR.PREFIX_OVERLAP, 'overlaps a SUBSCRIBE_NAMESPACE of this session'));
-    return this;
-  }
   var prefix = o.namespace.slice();
   return this._sendUpdate([{ type: PARAM.TRACK_NAMESPACE_PREFIX, value: prefix }].concat(o.params || []), function () {
     self.namespace = prefix;
@@ -2427,7 +2668,6 @@ NamespaceWatch.prototype._dropOutside = function () {
 // § Namespace Subscription State Management: a reset or FIN of the
 // stream = NAMESPACE_DONE for every active namespace.
 NamespaceWatch.prototype._onEnd = function () {
-  removeFrom(this._session._nsOut, this);
   var self = this, all = [];
   this._active.forEach(function (ns) { all.push(ns); });
   this._active.clear();
@@ -2436,10 +2676,9 @@ NamespaceWatch.prototype._onEnd = function () {
 
 
 // SUBSCRIBE_TRACKS, ours. The PUBLISHes it brings arrive on their own
-// streams and carry no reference to it: the session routes a PUBLISH by
-// its namespace to the one active watch whose prefix covers it (prefixes
-// cannot overlap). Without a 'publish' listener here, they go to the
-// session's on('publish').
+// streams and name it in SUBSCRIBE_TRACKS_ID: the session routes each to
+// the watch it names. Without a 'publish' listener here (or once the
+// watch is closed), they go to the session's on('publish').
 function TracksWatch(session, o) {
   OutgoingRequest.call(this, session, o);
   this._what = 'SUBSCRIBE_TRACKS';
@@ -2457,10 +2696,10 @@ TracksWatch.prototype._onEvent = function (m) {
 };
 
 /**
- * REQUEST_UPDATE: namespace (TRACK_NAMESPACE_PREFIX), forward,
- * rangeFilters / removeFilters (TRACK_PROPERTY_FILTER — what the draft
- * allows here), params. Affects PUBLISHes still to come, not the
- * subscriptions already made. cb(err).
+ * REQUEST_UPDATE: namespace (TRACK_NAMESPACE_PREFIX), paused (or
+ * forward), rangeFilters / removeFilters (TRACK_PROPERTY_FILTER — what
+ * the draft allows here), params. Affects PUBLISHes still to come, not
+ * the subscriptions already made (§ TRACK_NAMESPACE_PREFIX). cb(err).
  */
 TracksWatch.prototype.update = function (o, cb) {
   var self = this;
@@ -2469,22 +2708,15 @@ TracksWatch.prototype.update = function (o, cb) {
   var params = [];
   var prefix = null;
   if (o.namespace) {
-    var others = this._session._tracksOut.filter(function (w) { return w !== self; });
-    var probe = { namespace: o.namespace, _overlapping: OutgoingRequest.prototype._overlapping };
-    if (probe._overlapping(others)) {
-      if (cb) later(cb, requestError(REQUEST_ERROR.PREFIX_OVERLAP, 'overlaps a SUBSCRIBE_TRACKS of this session'));
-      return this;
-    }
     prefix = o.namespace.slice();
     params.push({ type: PARAM.TRACK_NAMESPACE_PREFIX, value: prefix });
   }
-  if (o.forward !== undefined) params.push({ type: PARAM.FORWARD, value: o.forward ? 1 : 0 });
+  var paused = pausedOption(o, 'TracksWatch.update');
+  if (paused !== undefined) params.push({ type: PARAM.PAUSED, value: paused ? 1 : 0 });
   params = params.concat(filterParams(o.rangeFilters, o.removeFilters));
   if (o.params) params = params.concat(o.params);
   return this._sendUpdate(params, function () { if (prefix) self.namespace = prefix; }, cb, o.auth);
 };
-
-TracksWatch.prototype._onEnd = function () { removeFrom(this._session._tracksOut, this); };
 
 
 // ── Requests the peer sent ────────────────────────────────────────
@@ -2531,7 +2763,7 @@ IncomingRequest.prototype.accept = function (o) {
 /** REQUEST_ERROR (default per type) and FIN. */
 IncomingRequest.prototype.reject = function (code, reason, o) {
   this._checkAnswer('reject');
-  var m = this._session._errorMessage(code === undefined ? this._defaultError : code, reason, o, 'namespace', 'reject()');
+  var m = this._session._errorMessage(code === undefined ? this._defaultError : code, reason, o, 'namespace', 'reject()', this);
   this._answered = true;
   this._heldUpdates = null;
   this._session._send(this._st, buildMessage(m), true);
@@ -2570,7 +2802,7 @@ IncomingRequest.prototype._onEnd = function () {};
 
 IncomingRequest.prototype._onMessage = function (m) {
   if (m.type !== MSG.REQUEST_UPDATE) {
-    throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' is not valid on ' + this._what);
+    throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' is not valid on ' + this._what);
   }
   this._session._checkPeerRequestId(m.requestId);
   if (this._closed) return;
@@ -2593,13 +2825,24 @@ IncomingRequest.prototype._onUpdate = function (m) {
     return;
   }
   // The application hears it first; u.expires set there goes into the
-  // OK. What it sends meanwhile (NAMESPACE …) follows the OK — those
-  // messages are relative to the updated state.
+  // OK, and u.reject(code, reason) refuses the update instead (§ Updating
+  // Namespace Subscriptions: REQUEST_ERROR, and the request stream closes).
+  // What it sends meanwhile (NAMESPACE …) follows the OK — those messages
+  // are relative to the updated state.
+  var refused = null, self = this;
+  r.info.reject = function (code, reason) {
+    if (!self._deferred) throw new Error(self._what + ': update.reject() goes inside the \'update\' handler');
+    refused = { code: code === undefined ? REQUEST_ERROR.INTERNAL_ERROR : code, reason: reason || '' };
+  };
   this._deferred = [];
   try { this._ee.emit('update', r.info); } finally {
     var later_ = this._deferred;
     this._deferred = null;
-    if (!this._closed) {
+    if (refused && !this._closed) {
+      s._send(this._st, buildMessage({ type: MSG.REQUEST_ERROR, errorCode: refused.code, retryInterval: 0, reason: refused.reason }), true);
+      s._forget(this._st);
+      this._end(null);
+    } else if (!this._closed) {
       var ok = r.info.expires !== undefined ? [{ type: PARAM.EXPIRES, value: r.info.expires }] : [];
       s._send(this._st, buildMessage({ type: MSG.REQUEST_OK, params: ok, properties: [] }), false);
       for (var i = 0; i < later_.length; i++) s._send(this._st, later_[i], false);
@@ -2634,20 +2877,17 @@ IncomingRequest.prototype._peerCancelled = function (how, code) {
 
 IncomingRequest.prototype._sessionClosed = function () { this._end(null); };
 
-// A prefix update on a namespace subscription: refused when it overlaps
-// another of the same type.
-function prefixUpdate(req, m, list) {
+// A prefix update on a namespace subscription (TRACK_NAMESPACE_PREFIX):
+// { prefix }, { error, reason } for a reserved namespace, or null when the
+// update has none. Overlapping another request is fine (draft-23 dropped
+// PREFIX_OVERLAP).
+function prefixUpdate(m) {
   var p = getParam(m.params, PARAM.TRACK_NAMESPACE_PREFIX);
   if (p === undefined) return null;
   var prefix = textList(p);
   // The same refusal as such a request would get (§ Session-Level Tracks
   // and Namespaces, § Reserved Namespaces).
   if (reservedNamespace(prefix)) return { error: REQUEST_ERROR.DOES_NOT_EXIST, reason: reservedNamespace(prefix) };
-  for (var i = 0; i < list.length; i++) {
-    if (list[i] !== req && !list[i]._closed && namespacesOverlap(list[i].namespace, prefix)) {
-      return { error: REQUEST_ERROR.PREFIX_OVERLAP, reason: 'the new prefix overlaps another subscription' };
-    }
-  }
   return { prefix: prefix };
 }
 
@@ -2667,7 +2907,8 @@ PublishNamespaceRequest.prototype.constructor = PublishNamespaceRequest;
 // SUBSCRIBE_NAMESPACE from the peer. After accept(): add(ns) → NAMESPACE,
 // remove(ns) → NAMESPACE_DONE, with full namespaces under the prefix.
 // 'update' (u) with u.namespace when the prefix changed: what no longer
-// matches was dropped (both sides do the same); add what matches now.
+// matches was dropped (§ Updating Namespace Subscriptions: the REQUEST_OK
+// implies a NAMESPACE_DONE for it); add what matches now.
 function SubscribeNamespaceRequest(session, st, req) {
   IncomingRequest.call(this, session, st, req);
   this._what = 'SubscribeNamespaceRequest';
@@ -2678,7 +2919,11 @@ function SubscribeNamespaceRequest(session, st, req) {
 SubscribeNamespaceRequest.prototype = Object.create(IncomingRequest.prototype);
 SubscribeNamespaceRequest.prototype.constructor = SubscribeNamespaceRequest;
 
-/** NAMESPACE for a full namespace under the prefix; again = nothing. */
+/**
+ * NAMESPACE for a full namespace under the prefix; again = nothing.
+ * (§ NAMESPACE: it is sent again when its Parameters change. The draft
+ * defines no parameter for NAMESPACE, so there is nothing to change yet.)
+ */
 SubscribeNamespaceRequest.prototype.add = function (ns) {
   this._checkOpen('add');
   this._checkUnder(ns, 'add');
@@ -2687,7 +2932,7 @@ SubscribeNamespaceRequest.prototype.add = function (ns) {
   var key = namespaceKey(ns);
   if (this._sent.has(key)) return;
   this._sent.set(key, ns.slice());
-  this._sendMsg({ type: MSG.NAMESPACE, namespace: ns.slice(this.namespace.length) });
+  this._sendMsg({ type: MSG.NAMESPACE, namespace: ns.slice(this.namespace.length), params: [] });
 };
 
 /** NAMESPACE_DONE for one added before. */
@@ -2713,7 +2958,7 @@ SubscribeNamespaceRequest.prototype._checkUnder = function (ns, what) {
 };
 
 SubscribeNamespaceRequest.prototype._applyUpdate = function (m) {
-  var p = prefixUpdate(this, m, this._session._nsIn);
+  var p = prefixUpdate(m);
   if (p && p.error) return p;
   if (p) {
     var self = this, gone = [];
@@ -2724,20 +2969,21 @@ SubscribeNamespaceRequest.prototype._applyUpdate = function (m) {
   return { info: { namespace: p ? p.prefix : undefined, params: m.params } };
 };
 
-SubscribeNamespaceRequest.prototype._onEnd = function () { removeFrom(this._session._nsIn, this); };
 
 
 // SUBSCRIBE_TRACKS from the peer. After accept(): publish(o) makes the
-// PUBLISH for one track, carrying this request's subscription settings;
-// skip(ns, name) → PUBLISH_SKIPPED. Fields: namespace (prefix), forward,
-// priority, groupOrder, filter, fill, rangeFilters (object filters),
-// trackFilters (TRACK_PROPERTY_FILTER), includeProperties, params.
+// PUBLISH for one track, carrying this request's subscription settings
+// and SUBSCRIBE_TRACKS_ID; skip(ns, name) → PUBLISH_SKIPPED. Fields:
+// namespace (prefix), paused, forward, priority, groupOrder, filter,
+// fill, rangeFilters (object filters), trackFilters
+// (TRACK_PROPERTY_FILTER), includeProperties, params.
 function SubscribeTracksRequest(session, st, req) {
   IncomingRequest.call(this, session, st, req);
   this._what = 'SubscribeTracksRequest';
   this._kind = 'subscribeTracks';
   this._defaultError = REQUEST_ERROR.DOES_NOT_EXIST;
   this._skipped = {};
+  this._published = {};            // tracks PUBLISHed for this request (never again)
 }
 SubscribeTracksRequest.prototype = Object.create(IncomingRequest.prototype);
 SubscribeTracksRequest.prototype.constructor = SubscribeTracksRequest;
@@ -2749,20 +2995,29 @@ SubscribeTracksRequest.prototype.constructor = SubscribeTracksRequest;
  * Returns the TrackWriter — its openFill() serves this request's fill —
  * or null when the track is not for this subscriber: its Track Properties
  * fail TRACK_PROPERTY_FILTER, or the subscriber itself published it to us.
+ * § Updating Namespace Subscriptions: "the publisher MUST NOT send another
+ * PUBLISH for a Track it already published for that SUBSCRIBE_TRACKS" —
+ * a second publish() of the same track on this request throws.
  */
 SubscribeTracksRequest.prototype.publish = function (o) {
   this._checkOpen('publish');
   if (!o || !Array.isArray(o.namespace) || !namespaceHasPrefix(o.namespace, this.namespace)) {
     throw new Error('SubscribeTracksRequest.publish(): the namespace is not under the prefix');
   }
-  if (this._skipped[namespaceKey(o.namespace, o.name)]) {
+  var key = namespaceKey(o.namespace, o.name);
+  if (this._skipped[key]) {
     throw new Error('SubscribeTracksRequest.publish(): this track was skipped (PUBLISH_SKIPPED)');
+  }
+  if (this._published[key]) {
+    throw new Error('SubscribeTracksRequest.publish(): this track was already published for this SUBSCRIBE_TRACKS');
   }
   if (!trackFiltersPass(this.trackFilters, o.properties || [])) return null;
   // § Mandatory to Understand Track Properties: not for this subscriber.
   if (this._session._unknownMandatory(o.properties, false) !== null) return null;
   if (this._session._peerPublished(o.namespace, o.name)) return null;
-  return this._session._publish(o, this);
+  var w = this._session._publish(o, this);
+  this._published[key] = true;
+  return w;
 };
 
 /** PUBLISH_SKIPPED: no PUBLISH for this track will follow on this request. */
@@ -2776,60 +3031,48 @@ SubscribeTracksRequest.prototype.skip = function (ns, name) {
 };
 
 SubscribeTracksRequest.prototype._applyUpdate = function (m) {
-  var p = prefixUpdate(this, m, this._session._tracksIn);
+  var p = prefixUpdate(m);
   if (p && p.error) return p;
   var all = updateRangeFilters(this.trackFilters, m.params);
   var bad = checkRangeFilters(all, this._session._maxFilterRanges, [PARAM.TRACK_PROPERTY_FILTER]);
   if (bad) return { error: REQUEST_ERROR.INVALID_FILTER, reason: bad };
   var d = describeParams(m.params, {});
   if (p) this.namespace = p.prefix;
-  if (d.forward !== undefined) this.forward = d.forward;
+  if (d.paused !== undefined) { this.paused = d.paused; this.forward = d.forward; }
   this.trackFilters = all;
-  return { info: { namespace: p ? p.prefix : undefined, forward: d.forward, trackFilters: all, params: m.params } };
+  return { info: { namespace: p ? p.prefix : undefined, paused: d.paused, forward: d.forward, trackFilters: all, params: m.params } };
 };
-
-SubscribeTracksRequest.prototype._onEnd = function () { removeFrom(this._session._tracksIn, this); };
 
 
 // Dispatch of the three, from _pumpRequestIn.
 MoqtSession.prototype._onNamespaceRequest = function (st, m) {
   var req = { requestId: m.requestId, auth: m.auth, namespace: textList(m.namespace), params: m.params };
-  var r, list = null, event;
+  var r, event;
   if (m.type === MSG.PUBLISH_NAMESPACE) {
     r = new PublishNamespaceRequest(this, st, req);
     event = 'publishNamespace';
   } else if (m.type === MSG.SUBSCRIBE_NAMESPACE) {
     r = new SubscribeNamespaceRequest(this, st, req);
-    list = this._nsIn;
     event = 'subscribeNamespace';
   } else {
     describeParams(m.params, req);
-    if (req.forward === undefined) req.forward = true;
+    if (req.paused === undefined) { req.paused = false; req.forward = true; }
     var all = rangeFiltersOf(m.params);
     req.rangeFilters = all.filter(function (f) { return f.type !== PARAM.TRACK_PROPERTY_FILTER; });
     req.trackFilters = all.filter(function (f) { return f.type === PARAM.TRACK_PROPERTY_FILTER; });
     var inc = getParam(m.params, PARAM.INCLUDE_PROPERTIES);
-    if (inc !== undefined && inc > 1) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'INCLUDE_PROPERTIES must be 0 or 1');
+    if (inc !== undefined && inc > 1) throw SessionError(SESSION_ERROR.INVALID_PARAMETER, 'INCLUDE_PROPERTIES must be 0 or 1');
     req.includeProperties = inc === undefined ? 1 : Number(inc);
     var fp = getParam(m.params, PARAM.FILL_PARAMETERS);
     if (fp !== undefined) req.fill = describeFill(fp, req);
     r = new SubscribeTracksRequest(this, st, req);
-    list = this._tracksIn;
     event = 'subscribeTracks';
     var bad = checkRangeFilters(all, this._maxFilterRanges, OBJECT_RANGE_FILTERS.concat([PARAM.TRACK_PROPERTY_FILTER])) ||
-              (req.fill ? checkRangeFilters(req.fill.rangeFilters, this._maxFilterRanges, OBJECT_RANGE_FILTERS) : null);
+              (req.fill ? checkRangeFilters(req.fill.rangeFilters, this._maxFilterRanges, OBJECT_RANGE_FILTERS) : null) ||
+              this._rangesOverOurLimit(m.params);
     if (bad) { st.request = r; r.reject(REQUEST_ERROR.INVALID_FILTER, bad); return; }
   }
   st.request = r;
-  if (list) {
-    for (var i = 0; i < list.length; i++) {
-      if (namespacesOverlap(list[i].namespace, req.namespace)) {
-        r.reject(REQUEST_ERROR.PREFIX_OVERLAP, 'overlaps a request of the same type in this session');
-        return;
-      }
-    }
-    list.push(r);
-  }
   if (this._ee.listenerCount(event) === 0) {
     r.reject(REQUEST_ERROR.NOT_SUPPORTED, MSG_NAMES[m.type] + ' is not served here');
     return;
@@ -2848,7 +3091,11 @@ MoqtSession.prototype._onNamespaceRequest = function (st, m) {
  *
  * @param {object} o
  *   namespace, name     required (not under ".session")
- *   forward             initial state (default true)
+ *   paused / forward    initial state (default not paused): PAUSED
+ *   filter              LOCATION_FILTER — the initial subscription filter
+ *   fill                FILL_PARAMETERS (as subscribe()): the publisher
+ *                       serves it with writer.openFill(), on a fill
+ *                       stream named by the PUBLISH's Request ID
  *   properties          Track Properties
  *   largest             { group, object } — LARGEST_OBJECT, when known
  *   delivery            'subgroup' (default) | 'datagram'
@@ -2874,6 +3121,8 @@ MoqtSession.prototype._publish = function (o, via) {
   if (this._closed) throw new Error('MoqtSession.publish: session is closed');
   var notUnderstood = this._unknownMandatory(o.properties, false);
   if (notUnderstood !== null) throw new Error('MoqtSession.publish: the peer does not support track property 0x' + notUnderstood.toString(16));
+  var badProps = propertyListProblem(o.properties || [], 'track');
+  if (badProps) throw new Error('MoqtSession.publish: Track Properties: ' + badProps);
   // § GOAWAY: no new requests to a peer that sent one — the writer fails
   // the way a refused PUBLISH does ('error', then 'close').
   if (this._goawayReceived) {
@@ -2890,13 +3139,15 @@ MoqtSession.prototype._publish = function (o, via) {
   var writer = new TrackWriter(this, st, o.namespace, o.name, true);
   writer._configure(o);
   writer._alias = this._nextAlias++;
-  writer._forward = o.forward !== false;
+  var paused = via ? !!via.paused : pausedOption(o, 'MoqtSession.publish');
+  writer._forward = !paused;
   writer._requestId = this._allocRequestId();
   writer._established = true;
   st.request = writer;
   var params = [];
   if (via) {
     writer._applySubscriber(via, true);
+    writer._forward = !paused;
     writer._filter = via.filter || null;
     writer._rangeFilters = via.rangeFilters || [];
     if (via.fill) writer.fill = via.fill;
@@ -2905,8 +3156,22 @@ MoqtSession.prototype._publish = function (o, via) {
     if (via.filter) params.push({ type: PARAM.LOCATION_FILTER, value: via.filter });
     if (via.objectDeliveryTimeout !== undefined) params.push({ type: PARAM.OBJECT_DELIVERY_TIMEOUT, value: via.objectDeliveryTimeout });
     if (via.subgroupDeliveryTimeout !== undefined) params.push({ type: PARAM.SUBGROUP_DELIVERY_TIMEOUT, value: via.subgroupDeliveryTimeout });
+    // § Parameters on SUBSCRIBE_TRACKS: FILL_PARAMETERS goes into the
+    // PUBLISH as it came; the range filters and INCLUDE_PROPERTIES, which
+    // PUBLISH cannot carry, are applied here only (see README).
+    if (via.fill) params.push({ type: PARAM.FILL_PARAMETERS, value: via.fill.params || [] });
+    // § SUBSCRIBE_TRACKS_ID: the SUBSCRIBE_TRACKS's Request ID.
+    params.push({ type: PARAM.SUBSCRIBE_TRACKS_ID, value: via.requestId });
+  } else if (o.fill !== undefined && o.fill !== null && o.fill !== false) {
+    // § FILL PARAMETERS in PUBLISH: the publisher opens a fill fetch
+    // stream named by the PUBLISH's Request ID (openFill()).
+    var inner = fillParams(o.fill);
+    params.push({ type: PARAM.FILL_PARAMETERS, value: inner });
+    writer._filter = o.filter || null;
+    writer.fill = describeFill(inner, { filter: writer._filter, rangeFilters: [] });
   }
-  if (!writer._forward) params.push({ type: PARAM.FORWARD, value: 0 });
+  if (!via && o.filter) params.push({ type: PARAM.LOCATION_FILTER, value: o.filter });
+  if (paused) params.push({ type: PARAM.PAUSED, value: 1 });
   if (o.largest) params.push({ type: PARAM.LARGEST_OBJECT, value: o.largest });
   if (o.expires !== undefined) params.push({ type: PARAM.EXPIRES, value: o.expires });
   writer._noteLargest(o.largest);
@@ -2939,9 +3204,14 @@ MoqtSession.prototype._onPublish = function (st, m) {
     requestId: m.requestId, auth: m.auth,
     namespace: textList(m.namespace),
     name: toText(m.trackName),
+    paused: false,
     forward: true,
     params: m.params,
   });
+  // § Track Properties of a PUBLISH: malformed ones make the track malformed.
+  var badProps = propertyListProblem(m.properties, 'track');
+  // Which of our SUBSCRIBE_TRACKS it answers (SUBSCRIBE_TRACKS_ID), if any.
+  var watch = this._tracksWatchFor(m.params);
   var track = new Track(this, req.namespace, req.name);
   track._stream = st;
   track._requestId = m.requestId;
@@ -2952,27 +3222,43 @@ MoqtSession.prototype._onPublish = function (st, m) {
   track._filter = req.filter || null;
   track._incoming = true;
   track._answered = false;
+  // § GROUP_ORDER in a PUBLISH: the subscription's group order (its fill's too).
+  track._groupOrder = req.groupOrder;
   exposeRequest(track, req);
   st.request = track;
+  if (badProps) {
+    // § Malformed Tracks: a PUBLISH whose Track Properties break the rules
+    // is cancelled. REQUEST_ERROR's MALFORMED_TRACK is only a FETCH's
+    // answer (§ Request Error Codes), so the generic code (see README).
+    track.reject(REQUEST_ERROR.INTERNAL_ERROR, 'malformed track: Track Properties: ' + badProps);
+    return;
+  }
   if (unknown !== null) {
     // § Mandatory to Understand Track Properties: a PUBLISH we cannot
-    // process is refused, before the application sees it.
-    track.reject(REQUEST_ERROR.UNSUPPORTED_EXTENSION, 'mandatory track property 0x' + unknown.toString(16));
+    // process is refused, before the application sees it, naming every
+    // property not understood (UNSUPPORTED_PROPERTY Error Details).
+    track.reject(REQUEST_ERROR.UNSUPPORTED_EXTENSION, 'mandatory track property 0x' + unknown.toString(16),
+                 { unsupportedProperties: this._unknownMandatoryList(m.properties, true) });
     return;
   }
   this._peerTracks.set(namespaceKey(req.namespace, req.name), track);
 
-  // A PUBLISH under the prefix of one of our SUBSCRIBE_TRACKS answers it.
-  var watch = this._tracksWatchFor(req.namespace);
-  if (watch && watch._ee.listenerCount('publish') > 0) {
+  // § FILL PARAMETERS in PUBLISH: the fill comes on a fetch stream named
+  // by the PUBLISH's Request ID.
+  var fp = getParam(m.params, PARAM.FILL_PARAMETERS);
+  if (fp !== undefined && !req.paused) {
+    var mine = watch && watch._fill;
+    var ff = describeParams(fp, {}).filter;
+    track._fill = mine || normalizeFill(ff && ff.filterType === LOCATION_FILTER.RELATIVE_START_GROUP ? { groups: Number(ff.startGroup) }
+                                        : ff ? { filter: ff } : {}, []);
+    this._fetchTargets.set(m.requestId, { requestId: m.requestId, target: track, fill: track._fill });
+  }
+
+  // A PUBLISH naming one of our SUBSCRIBE_TRACKS (SUBSCRIBE_TRACKS_ID).
+  if (watch && !watch._closed && watch._ee.listenerCount('publish') > 0) {
     track.via = watch;
-    track._groupOrder = watch._groupOrder;
+    if (watch._groupOrder !== undefined) track._groupOrder = watch._groupOrder;
     track._rangeFilters = watch._rangeFilters;
-    if (watch._fill) {
-      // Its fill comes on a fetch stream named by the PUBLISH's Request ID.
-      track._fill = watch._fill;
-      this._fetchTargets.set(m.requestId, { requestId: m.requestId, target: track, fill: watch._fill });
-    }
     watch._ee.emit('publish', track);
     return;
   }
@@ -2992,7 +3278,7 @@ MoqtSession.prototype._pumpSubgroup = function (st) {
   var d = st.data;
   if (!d) {
     var h = st.q.parse(parseSubgroupHeader);
-    if (h === null) return this._endCheck(st);
+    if (h === null) { if (this._headerTooLarge(st)) return this._dropLarge(st); return this._endCheck(st); }
     d = st.data = { header: h, prev: null, pending: null, track: null };
     var track = this._tracksByAlias.get(h.trackAlias);
     if (track) {
@@ -3007,7 +3293,7 @@ MoqtSession.prototype._pumpSubgroup = function (st) {
   for (;;) {
     if (!d.pending) {
       var o = st.q.parse(parseSubgroupObjectHeader, d.header, d.prev);
-      if (o === null) break;
+      if (o === null) { if (this._headerTooLarge(st)) return this._dropLarge(st); break; }
       var inParts = o.payloadLength > 0 && d.track instanceof Track && d.track._partialFor();
       if (this._maxObjectSize && o.payloadLength > this._maxObjectSize && !inParts) return this._dropLarge(st);
       d.pending = o;
@@ -3062,15 +3348,23 @@ MoqtSession.prototype._pumpSubgroup = function (st) {
 
   if (st.finRecv) {
     if (d.pending || st.q.length) {
-      throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'subgroup stream ended mid-object');
+      throw SessionError(SESSION_ERROR.TRUNCATED_OBJECT, 'subgroup stream ended mid-object');
     }
-    if (d.track && d.header.subgroupId !== null &&
+    // The alias not known yet, or its objects not checked yet: the end of
+    // the subgroup is checked in order with them (_flushBacklog).
+    var fin = { groupId: d.header.groupId, subgroupId: d.header.subgroupId, last: d.prev, endOfGroup: d.header.endOfGroup };
+    var deferred = d.header.subgroupId !== null && d.prev !== null && (!d.track || !!d.track._backlogRaw);
+    if (deferred) {
+      if (d.track) d.track._backlog.push({ _fin: fin });
+      else if (this._unknownAlias.has(d.header.trackAlias)) this._hold(d.header.trackAlias, { _fin: fin }, st);
+    } else if (d.track && d.header.subgroupId !== null &&
         !checkSubgroupEnd(d.track, d.header.groupId, d.header.subgroupId, d.prev, d.header.endOfGroup)) return;
     // § Subgroup Header END_OF_GROUP + FIN: nothing after the last object
     // of this stream exists in the group.
-    if (d.track && d.header.endOfGroup && d.prev !== null) {
-      d.track._range('nonexistent', { group: Number(d.header.groupId), object: Number(d.prev) + 1 },
-                     { group: Number(d.header.groupId), object: Infinity });
+    if (!deferred && d.track && d.header.endOfGroup && d.prev !== null && d.prev < U64_MAX) {
+      var fg = normU64(d.header.groupId);
+      d.track._range('nonexistent', { group: fg, object: addExact(d.prev, 1) },
+                     { group: fg, object: Infinity });
     }
     if (d.track) d.track._dataStreamEnded(st, true);
     this._forget(st);
@@ -3089,7 +3383,7 @@ MoqtSession.prototype._pumpFetch = function (st) {
   var d = st.data;
   if (!d) {
     var h = st.q.parse(parseFetchHeader);
-    if (h === null) return this._endCheck(st);
+    if (h === null) { if (this._headerTooLarge(st)) return this._dropLarge(st); return this._endCheck(st); }
     var entry = this._fetchTargets.get(h.requestId);
     if (!entry || entry.target._closed) {
       this._stopSending(st, STREAM_RESET.CANCELLED);
@@ -3111,12 +3405,20 @@ MoqtSession.prototype._pumpFetch = function (st) {
   for (;;) {
     if (!d.pending) {
       var e = st.q.parse(parseFetchObjectHeader, d.prior, d.descending);
-      if (e === null) break;
-      if (e.range !== undefined) {
-        this._fetchMarker(t, d, e.range === FETCH_RANGE.NONEXISTENT ? 'nonexistent' : e.range === FETCH_RANGE.UNKNOWN ? 'unknown' : 'timedout',
-                          { group: Number(e.groupId), object: Number(e.objectId) });
+      if (e === null) { if (this._headerTooLarge(st)) return this._dropLarge(st); break; }
+      if (e.end !== undefined) {
+        // § Prior Object Fields: End of Group (0x80) / End of Track (0x81)
+        // — the prior Object is the last of its Group, or of the Track.
+        if (this._fetchEnd(t, d, e) === false) return;
         d.prior = nextFetchPrior(d.prior, e);
-        d.last = { group: Number(e.groupId), object: Number(e.objectId) };
+        continue;
+      }
+      if (e.range !== undefined) {
+        var ml = { group: normU64(e.groupId), object: normU64(e.objectId) };
+        this._fetchMarker(t, d, fetchRangeKind(e.range), ml);
+        if (t._closed) return;
+        d.prior = nextFetchPrior(d.prior, e);
+        d.last = ml;
         continue;
       }
       var partsHere = e.payloadLength > 0 && t._partialFor();
@@ -3127,8 +3429,9 @@ MoqtSession.prototype._pumpFetch = function (st) {
     if (d.partialObj || (p.payloadLength > 0 && t._partialFor())) {
       if (!d.partialObj) {
         this._fetchGapBefore(t, d, p.groupId, p.objectId);
+        if (t._closed) return;
         d.prior = nextFetchPrior(d.prior, p);
-        d.last = { group: Number(p.groupId), object: Number(p.objectId) };
+        d.last = { group: normU64(p.groupId), object: normU64(p.objectId) };
         var fmeta = {
           groupId: p.groupId, subgroupId: p.subgroupId, objectId: p.objectId,
           publisherPriority: p.publisherPriority, properties: p.properties, status: OBJECT_STATUS.NORMAL,
@@ -3151,8 +3454,9 @@ MoqtSession.prototype._pumpFetch = function (st) {
     if (p.payloadLength > st.q.length) break;
     d.pending = null;
     this._fetchGapBefore(t, d, p.groupId, p.objectId);
+    if (t._closed) return;
     d.prior = nextFetchPrior(d.prior, p);
-    d.last = { group: Number(p.groupId), object: Number(p.objectId) };
+    d.last = { group: normU64(p.groupId), object: normU64(p.objectId) };
     var fo = {
       groupId: p.groupId, subgroupId: p.subgroupId, objectId: p.objectId,
       publisherPriority: p.publisherPriority, properties: p.properties, status: OBJECT_STATUS.NORMAL,
@@ -3167,7 +3471,7 @@ MoqtSession.prototype._pumpFetch = function (st) {
 
   if (st.finRecv) {
     if (d.pending || st.q.length) {
-      throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'fetch stream ended mid-object');
+      throw SessionError(SESSION_ERROR.TRUNCATED_OBJECT, 'fetch stream ended mid-object');
     }
     d.finished = true;
     t._dataStreamEnded(st, true);
@@ -3188,25 +3492,60 @@ MoqtSession.prototype._pumpFetch = function (st) {
 // the request carried Range Filters, is unknown (it may simply not have
 // matched): the tail of the earlier entry's group and the head of the
 // later one's.
+function fetchRangeKind(code) {
+  return code === FETCH_RANGE.NONEXISTENT ? 'nonexistent' : code === FETCH_RANGE.UNKNOWN ? 'unknown'
+       : code === FETCH_RANGE.GONE ? 'gone' : 'timedout';
+}
+
+// What a fetch stream says about Locations it did not carry: a 'range'
+// event, after § Malformed Tracks 10 for non-existence (see TrackValidator).
+MoqtSession.prototype._fetchReport = function (t, kind, from, to, marked) {
+  if (t._closed) return;
+  if (kind === 'nonexistent') {
+    var why = validatorOf(t).nonexistent(from, to, marked);
+    if (why) { t._malformed(why); return; }
+  }
+  t._range(kind, from, to);
+};
+
+// § FETCH End of Group / End of Track. The rest of the prior object's
+// group does not exist; End of Track also says nothing after it exists
+// (the fetch's endOfTrack). false when the track became malformed.
+MoqtSession.prototype._fetchEnd = function (t, d, e) {
+  var g = normU64(e.groupId), o = normU64(e.objectId);
+  var v = validatorOf(t);
+  var why = e.end === FETCH_END.TRACK ? v.trackEnd(g, o) : v.groupEnd(g, o);
+  if (why) { t._malformed(why); return false; }
+  if (o < U64_MAX && (!d.last || d.last.group !== g || d.last.object < U64_MAX)) {
+    t._range('nonexistent', { group: g, object: addExact(o, 1) }, { group: g, object: Infinity });
+  }
+  d.last = { group: g, object: U64_MAX };     // its group is over
+  if (e.end === FETCH_END.TRACK) {
+    d.endOfTrack = true;
+    if (t._fetchEndOfTrack) t._fetchEndOfTrack({ group: g, object: o });
+  }
+  return !t._closed;
+};
+
 MoqtSession.prototype._fetchGapKind = function (d) {
   return d.entry.fill && d.entry.fill.rangeFilters && d.entry.fill.rangeFilters.length ? 'unknown' : 'nonexistent';
 };
 
 MoqtSession.prototype._fetchGapBefore = function (t, d, group, object) {
   var kind = this._fetchGapKind(d);
-  var g = Number(group), o = Number(object);
+  var g = normU64(group), o = normU64(object);
   if (!d.last) {
     var start = this._fetchFirst(t, d);
-    if (start && start.group === g && o > start.object) t._range(kind, start, { group: g, object: o - 1 });
+    if (start && start.group === g && o > start.object) this._fetchReport(t, kind, start, { group: g, object: subU64(o, 1) }, false);
     return;
   }
   var from = nextLocation(d.last);
   if (from.group === g && from.object === o) return;
-  if (g === d.last.group) { t._range(kind, from, { group: g, object: o - 1 }); return; }
-  // Tail of the last group (unless a marker already ran to its end), and
-  // the head of this one.
-  if (d.last.object < Number.MAX_SAFE_INTEGER) t._range(kind, from, { group: d.last.group, object: Infinity });
-  if (o > 0) t._range(kind, { group: g, object: 0 }, { group: g, object: o - 1 });
+  if (g === d.last.group) { this._fetchReport(t, kind, from, { group: g, object: subU64(o, 1) }, false); return; }
+  // Tail of the last group (unless a marker or End of Group already ran
+  // to its end), and the head of this one.
+  if (d.last.object < U64_MAX) this._fetchReport(t, kind, from, { group: d.last.group, object: Infinity }, false);
+  if (o > 0) this._fetchReport(t, kind, { group: g, object: 0 }, { group: g, object: subU64(o, 1) }, false);
 };
 
 // The first Location of the stream, in its own order: the range's start
@@ -3214,27 +3553,29 @@ MoqtSession.prototype._fetchGapBefore = function (t, d, group, object) {
 MoqtSession.prototype._fetchFirst = function (t, d) {
   if (!d.descending) return t._fetchStart(d.entry);
   var top = t._fetchEnd(d.entry);
-  return top ? { group: Number(top.group), object: 0 } : null;
+  return top ? { group: normU64(top.group), object: 0 } : null;
 };
 
 // A marker (End of Range): every Location after the previous entry up to
 // `to`, inclusive, in stream order.
 MoqtSession.prototype._fetchMarker = function (t, d, kind, to) {
   var from = d.last ? afterLocation(d.last, d.descending) : this._fetchFirst(t, d);
-  if (from) this._fetchSpan(t, kind, from, to, d.descending);
+  if (from) this._fetchSpan(t, kind, from, to, d.descending, true);
 };
 
-// Report the span from `from` to `to` (both inclusive, stream order).
-MoqtSession.prototype._fetchSpan = function (t, kind, from, to, descending) {
+// Report the span from `from` to `to` (both inclusive, stream order);
+// `marked`: an End of Range said so (see _fetchReport).
+MoqtSession.prototype._fetchSpan = function (t, kind, from, to, descending, marked) {
   if (!descending) {
-    if (from.group < to.group || (from.group === to.group && from.object <= to.object)) t._range(kind, from, to);
+    if (from.group < to.group || (from.group === to.group && from.object <= to.object)) this._fetchReport(t, kind, from, to, marked);
     return;
   }
   if (from.group < to.group) return;
-  if (from.group === to.group) { if (from.object <= to.object) t._range(kind, from, to); return; }
-  if (from.object < Infinity && from.object <= Number.MAX_SAFE_INTEGER) t._range(kind, from, { group: from.group, object: Infinity });
-  if (to.group + 1 <= from.group - 1) t._range(kind, { group: to.group + 1, object: 0 }, { group: from.group - 1, object: Infinity });
-  t._range(kind, { group: to.group, object: 0 }, to);
+  if (from.group === to.group) { if (from.object <= to.object) this._fetchReport(t, kind, from, to, marked); return; }
+  if (from.object < Infinity && from.object <= U64_MAX) this._fetchReport(t, kind, from, { group: from.group, object: Infinity }, marked);
+  var midFrom = addExact(to.group, 1), midTo = sub1(from.group);
+  if (midFrom <= midTo) this._fetchReport(t, kind, { group: midFrom, object: 0 }, { group: midTo, object: Infinity }, marked);
+  this._fetchReport(t, kind, { group: to.group, object: 0 }, to, marked);
 };
 
 // The stream's end: unmarked Locations after the last entry up to the end
@@ -3253,14 +3594,14 @@ MoqtSession.prototype._fetchRest = function (t, d, kind, end) {
   var to;
   if (!d.descending) {
     if (!end) return;
-    to = { group: Number(end.group), object: Number(end.object) };
+    to = { group: normU64(end.group), object: end.object === Infinity ? Infinity : normU64(end.object) };
   } else {
     var start = t._fetchStart(d.entry);
     if (!start) return;
-    to = { group: Number(start.group), object: Infinity };
+    to = { group: normU64(start.group), object: Infinity };
   }
-  if (from.object > Number.MAX_SAFE_INTEGER && from.object !== Infinity) return;
-  this._fetchSpan(t, kind, from, to, d.descending);
+  if (from.object > U64_MAX && from.object !== Infinity) return;
+  this._fetchSpan(t, kind, from, to, d.descending, false);
 };
 
 // § Fetch State Management / § Opening and Closing Fill Fetch Streams: a
@@ -3275,26 +3616,32 @@ MoqtSession.prototype._fetchStreamReset = function (st, code) {
 };
 
 function afterLocation(l, descending) {
-  if (l.object >= Number.MAX_SAFE_INTEGER) return { group: descending ? l.group - 1 : l.group + 1, object: 0 };
-  return { group: l.group, object: l.object + 1 };
+  if (l.object >= U64_MAX) return { group: descending ? sub1(l.group) : addExact(l.group, 1), object: 0 };
+  return { group: l.group, object: addExact(l.object, 1) };
 }
 
-function nextLocation(l) { return { group: l.group, object: l.object + 1 }; }
+function nextLocation(l) { return { group: l.group, object: addExact(l.object, 1) }; }
 
 // § Prior Group ID Gap / Prior Object ID Gap: what an object says does
 // not exist reaches the application as 'range' (nonexistent), the same
 // signal as a fetch stream's gaps — before the object itself. Values that
 // cannot be right (larger than the ID) are left to the malformed check.
 function gapRanges(target, obj) {
+  var g = normU64(obj.groupId), o = normU64(obj.objectId);
+  // § Object Datagram END_OF_GROUP: nothing after it in the group exists.
+  if (obj.datagram && obj.endOfGroup && o < U64_MAX) {
+    target._range('nonexistent', { group: g, object: addExact(o, 1) }, { group: g, object: Infinity });
+  }
   if (obj.status !== undefined && obj.status !== OBJECT_STATUS.NORMAL) return;
-  var g = Number(obj.groupId), o = Number(obj.objectId);
   var gg = getProperty(obj.properties, PROPERTY.PRIOR_GROUP_ID_GAP);
-  if (gg !== undefined && Number(gg) > 0 && Number(gg) <= g) {
-    target._range('nonexistent', { group: g - Number(gg), object: 0 }, { group: g - 1, object: Infinity });
+  if (gg !== undefined) {
+    gg = normU64(gg);
+    if (gg > 0 && gg <= g) target._range('nonexistent', { group: subU64(g, gg), object: 0 }, { group: subU64(g, 1), object: Infinity });
   }
   var og = getProperty(obj.properties, PROPERTY.PRIOR_OBJECT_ID_GAP);
-  if (og !== undefined && Number(og) > 0 && Number(og) <= o) {
-    target._range('nonexistent', { group: g, object: o - Number(og) }, { group: g, object: o - 1 });
+  if (og !== undefined) {
+    og = normU64(og);
+    if (og > 0 && og <= o) target._range('nonexistent', { group: g, object: subU64(o, og) }, { group: g, object: subU64(o, 1) });
   }
 }
 
@@ -3305,10 +3652,13 @@ function defaultGroupOrder(props) {
 }
 
 // Routes an object to its Track, or holds it while the alias is unknown.
+// What was held is checked (§ Malformed Tracks) when it is handed over, in
+// arrival order with what follows it (see Track._flushBacklog).
 MoqtSession.prototype._deliver = function (alias, obj, st) {
   var track = this._tracksByAlias.get(alias);
   if (track) {
     if (st && !st.data.track) { st.data.track = track; track._dataStreamOpened(st); }
+    if (track._backlogRaw) { track._backlog.push({ _raw: obj }); return; }
     if (!checkObject(track, obj)) return;
     gapRanges(track, obj);
     track._receive(obj);
@@ -3318,9 +3668,18 @@ MoqtSession.prototype._deliver = function (alias, obj, st) {
     if (st) { this._stopSending(st, STREAM_RESET.CANCELLED); this._forget(st); }
     return;
   }
+  this._hold(alias, { _raw: heldCopy(obj) }, st);
+};
+
+// § Unknown Track Alias: held "briefly", per alias. At most
+// UNKNOWN_ALIAS_MAX_ALIASES aliases, plus one for each SUBSCRIBE of ours
+// still waiting for its answer and each PUBLISH of the peer's (their
+// aliases are the ones data may legitimately overtake); unknownAliasBytes
+// for all of them together, each entry counted at what it costs in memory.
+MoqtSession.prototype._hold = function (alias, entry, st) {
   var held = this._unknownAlias.get(alias);
   if (!held) {
-    if (this._unknownAlias.size >= UNKNOWN_ALIAS_MAX_ALIASES) {
+    if (this._unknownAlias.size >= UNKNOWN_ALIAS_MAX_ALIASES + this._awaitingOk.size + this._peerTracks.size) {
       if (st) { this._stopSending(st, STREAM_RESET.CANCELLED); this._forget(st); }
       return;
     }
@@ -3332,8 +3691,8 @@ MoqtSession.prototype._deliver = function (alias, obj, st) {
     }
     this._unknownAlias.set(alias, held);
   }
-  held.objects.push(obj);
-  this._heldBytes += heldSize(obj);
+  held.objects.push(entry);
+  this._heldBytes += heldSize(entry);
   if (st && held.streams.indexOf(st) < 0) held.streams.push(st);
   // Over the byte budget: the oldest held objects go, across aliases.
   var it = this._unknownAlias.values(), cur = it.next();
@@ -3343,7 +3702,28 @@ MoqtSession.prototype._deliver = function (alias, obj, st) {
   }
 };
 
-function heldSize(obj) { return obj.payload ? obj.payload.length : 0; }
+// What a held entry costs: its bytes (payload, property values — copied,
+// so no received buffer is pinned) and the object around them.
+var HELD_OVERHEAD = 128;
+function heldSize(e) {
+  var o = e._raw, n = HELD_OVERHEAD;
+  if (!o) return n;
+  if (o.payload) n += o.payload.length;
+  var props = o.properties || [];
+  for (var i = 0; i < props.length; i++) n += 16 + (props[i].value instanceof Uint8Array ? props[i].value.length : 0);
+  return n;
+}
+function heldCopy(obj) {
+  var c = {};
+  for (var k in obj) c[k] = obj[k];
+  if (obj.payload && obj.payload.length) c.payload = obj.payload.slice();
+  if (obj.properties && obj.properties.length) {
+    c.properties = obj.properties.map(function (p) {
+      return p.value instanceof Uint8Array ? { type: p.type, value: p.value.slice() } : p;
+    });
+  }
+  return c;
+}
 
 // Data for an unknown alias leaves the hold: given to its subscription
 // (returned), or dropped with its streams stopped.
@@ -3402,7 +3782,10 @@ MoqtSession.prototype._registerAlias = function (alias, track) {
   // Registration happens inside accept()/the subscribe callback path,
   // before the app has attached 'object'. Hand the held objects over on
   // the next tick; anything arriving meanwhile queues behind them.
+  // Not checked yet (§ Malformed Tracks): that happens at the hand-over,
+  // in order with what arrives meanwhile.
   track._backlog = held.objects;
+  track._backlogRaw = true;
   later(function () { track._flushBacklog(); });
 };
 
@@ -3439,6 +3822,9 @@ MoqtSession.prototype._retireAlias = function (alias, track) {
   if (cur && cur !== track) return;
   this._tracksByAlias.delete(alias);
   this._retiredAliases.add(alias);
+  // The newest RETIRED_ALIASES_KEPT: late data for an older one is held
+  // as for any unknown alias, and dropped when no subscription claims it.
+  if (this._retiredAliases.size > RETIRED_ALIASES_KEPT) this._retiredAliases.delete(this._retiredAliases.values().next().value);
   this._dropHeld(alias);
 };
 
@@ -3457,8 +3843,8 @@ MoqtSession.prototype._retireAlias = function (alias, track) {
 //     3 one subgroup FINed on several streams with different finals
 //     4 an object above a group's final object (END_OF_GROUP status, or
 //       the last before FIN on a stream with the END_OF_GROUP bit)
-//     5 an object above the track's final object (END_OF_TRACK status;
-//       a FETCH saying End of Track is another request — not compared)
+//     5 an object above the track's final object (END_OF_TRACK status,
+//       or the object before a FETCH's End of Track)
 //     6 the same object again with another payload or Immutable Properties
 //     7 the same object again by another Delivery Mode (subgroup /
 //       datagram) — read per object: a track may mix both (§ Objects)
@@ -3469,10 +3855,23 @@ MoqtSession.prototype._retireAlias = function (alias, track) {
 //     received inside a gap already given; groups: different values in
 //     one group
 //   § Mandatory to Understand Track Properties: one as an Object Property
+//     8 a supported Property outside its scope (a Track-only one as an
+//       Object Property); 9 a Property that may appear once, repeated
+//    10 an object received after it was recorded as not existing — by a
+//       Prior Gap, an End of Non-Existent Range, an unmarked fetch gap,
+//       End of Group / End of Track — or signalled as not existing after
+//       it was received. Gone and Unknown are not non-existence (§ Object
+//       States): receiving such an object is fine. An unmarked gap at the
+//       tail of a group in a FETCH is not recorded: "the final Object in
+//       the Group remains unknown" (condition 4); see README.
 //
-// What a fetch gap said does not exist and then arrives is NOT malformed
-// (§ Object States). State is kept for the newest `window` groups only:
-// a conflict with anything older goes unnoticed.
+// State is kept for the newest `window` groups only: a conflict with
+// anything older goes unnoticed. At most window + 1 groups are held at all
+// (groups below the window — a descending fetch, late datagrams — take the
+// place of the least recently opened one, never of the newest), and at
+// most OBJECTS_KEPT objects per group (the oldest go first).
+
+var OBJECTS_KEPT = 4096;
 
 function TrackValidator(window) {
   this._window = window;
@@ -3484,7 +3883,8 @@ function TrackValidator(window) {
 
 function GroupState() {
   this.objs = new Map();          // objectId → { hash, mode, subgroup, priority }
-  this.subgroups = new Map();     // subgroupId → { priority, final }
+  this.maxObj = null;             // the largest Object ID received (also of those no longer kept)
+  this.subgroups = new Map();     // subgroupId → { priority, final, max }
   this.final = null;              // largest Object ID that may exist
   this.objGaps = [];              // [from, to] objects said not to exist
   this.groupGap = undefined;      // Prior Group ID Gap value seen in this group
@@ -3497,11 +3897,33 @@ TrackValidator.prototype._group = function (g) {
     this._groups.set(g, st);
     if (this._newest === null || g > this._newest) {
       this._newest = g;
-      var floor = g - this._window, self = this;
+      var floor = g >= this._window ? subU64(g, this._window) : -1, self = this;
       this._groups.forEach(function (x, id) { if (id <= floor) self._groups.delete(id); });
+    }
+    if (this._groups.size > this._window + 1) {
+      for (var it = this._groups.keys(), k = it.next(); !k.done; k = it.next()) {
+        if (k.value !== this._newest && k.value !== g) { this._groups.delete(k.value); break; }
+      }
     }
   }
   return st;
+};
+
+GroupState.prototype.record = function (o, entry) {
+  this.objs.set(o, entry);
+  if (this.maxObj === null || o > this.maxObj) this.maxObj = o;
+  if (this.objs.size > OBJECTS_KEPT) this.objs.delete(this.objs.keys().next().value);
+};
+
+// Was any object in [from, to) received (of those kept)?
+GroupState.prototype.anyIn = function (from, to) {
+  if (to > from && subU64(to, from) <= this.objs.size) {
+    for (var k = from; k < to; k = addExact(k, 1)) if (this.objs.has(k)) return k;
+    return null;
+  }
+  var hit = null;
+  this.objs.forEach(function (e, k) { if (hit === null && k >= from && k < to) hit = k; });
+  return hit;
 };
 
 function inSpans(spans, v) {
@@ -3514,25 +3936,52 @@ function addSpan(spans, from, to) {
   if (spans.length > 64) spans.shift();
 }
 
-// 32-bit FNV-1a over bytes: enough to tell two payloads apart.
+// A 32-bit hash of a payload, to tell two copies of an object apart
+// (§ Malformed Tracks 6): MurmurHash3's mixing over little-endian 32-bit
+// words, four bytes a step (the payload's bytes, every one of them). It
+// takes the bytes in parts too (an object arriving in parts), with the
+// same result as all at once.
+function PayloadHash() { this.h = 0x811c9dc5; this.c = 0; this.n = 0; this.len = 0; }
+function hashMix(h, k) {
+  k = Math.imul(k, 0xcc9e2d51); k = (k << 15) | (k >>> 17); k = Math.imul(k, 0x1b873593);
+  h ^= k; h = (h << 13) | (h >>> 19);
+  return (Math.imul(h, 5) + 0xe6546b64) | 0;
+}
+PayloadHash.prototype.update = function (b) {
+  var h = this.h, c = this.c, n = this.n, i = 0, L = b.length;
+  this.len += L;
+  while (n && i < L) { c |= b[i++] << (8 * n); n = (n + 1) & 3; if (!n) { h = hashMix(h, c); c = 0; } }
+  var end = i + ((L - i) & ~3);
+  if (end - i >= 64) {
+    var dv = new DataView(b.buffer, b.byteOffset, L);
+    for (; i < end; i += 4) h = hashMix(h, dv.getInt32(i, true));
+  } else {
+    for (; i < end; i += 4) h = hashMix(h, b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24));
+  }
+  while (i < L) { c |= b[i++] << (8 * n); n = (n + 1) & 3; if (!n) { h = hashMix(h, c); c = 0; } }
+  this.h = h; this.c = c; this.n = n;
+};
+PayloadHash.prototype.digest = function () {
+  var h = this.h;
+  if (this.n) h = hashMix(h, this.c);
+  h ^= this.len;
+  h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); h ^= h >>> 16;
+  return h >>> 0;
+};
 function fingerprint(bytes) {
-  var h = 0x811c9dc5;
-  if (!bytes) return h;
-  for (var i = 0; i < bytes.length; i++) { h ^= bytes[i]; h = Math.imul(h, 0x01000193) >>> 0; }
-  return (h ^ bytes.length) >>> 0;
+  var x = new PayloadHash();
+  if (bytes) x.update(bytes);
+  return x.digest();
 }
 
 /** The reason `obj` makes the track malformed, or null (then it is recorded). */
 TrackValidator.prototype.object = function (obj) {
-  var g = Number(obj.groupId), o = Number(obj.objectId);
+  var g = normU64(obj.groupId), o = normU64(obj.objectId);
   var status = obj.status === undefined ? OBJECT_STATUS.NORMAL : obj.status;
   var props = obj.properties || [];
-  var bad = propertyListProblem(props);
+  var bad = propertyListProblem(props, 'object');
   if (bad) return bad;
-  for (var i = 0; i < props.length; i++) {
-    if (isMandatory(Number(props[i].type))) return 'a Mandatory Track Property as an Object Property';
-  }
-  if (inSpans(this._groupGaps, g)) return 'an object in group ' + g + ', which a Prior Group ID Gap said does not exist';
+  if (inSpans(this._groupGaps, g)) return 'an object in group ' + g + ', which was signalled as not existing';
   var te = this._trackEnd;
   if (te && (g > te.group || (g === te.group && o > te.object)) && status === OBJECT_STATUS.NORMAL) {
     return 'an object after the end of the track';
@@ -3540,8 +3989,9 @@ TrackValidator.prototype.object = function (obj) {
   var gs = this._group(g);
   if (gs.final !== null && o > gs.final && status === OBJECT_STATUS.NORMAL) return 'an object after the end of group ' + g;
   var mode = obj.datagram ? 'datagram' : 'subgroup';
-  var sgId = obj.datagram ? null : (obj.subgroupId === undefined ? 0 : Number(obj.subgroupId));
-  var pri = obj.publisherPriority;
+  var sgId = obj.datagram ? null : (obj.subgroupId === undefined ? 0 : normU64(obj.subgroupId));
+  // DEFAULT_PRIORITY (no priority on the wire): the track's default, when known.
+  var pri = obj.publisherPriority !== undefined ? obj.publisherPriority : this.defaultPriority;
 
   // 6, 7: the same object again
   var seen = gs.objs.get(o);
@@ -3557,79 +4007,144 @@ TrackValidator.prototype.object = function (obj) {
   // 1, 2: per subgroup
   if (sgId !== null) {
     var sg = gs.subgroups.get(sgId);
-    if (!sg) { sg = { priority: pri, final: null }; gs.subgroups.set(sgId, sg); }
+    if (!sg) { sg = { priority: pri, final: null, max: null }; gs.subgroups.set(sgId, sg); }
     else if (pri !== undefined && sg.priority !== undefined && sg.priority !== pri) return 'subgroup ' + g + ':' + sgId + ' with two Publisher Priorities';
+    else if (sg.priority === undefined) sg.priority = pri;
     if (sg.final !== null && o > sg.final) return 'an object after the end of subgroup ' + g + ':' + sgId;
   }
 
   if (status === OBJECT_STATUS.NORMAL) {
     // § Prior Object ID Gap
-    if (inSpans(gs.objGaps, o)) return 'object ' + g + ':' + o + ', which a Prior Object ID Gap said does not exist';
+    if (inSpans(gs.objGaps, o)) return 'object ' + g + ':' + o + ', which was signalled as not existing';
     var og = getProperty(props, PROPERTY.PRIOR_OBJECT_ID_GAP);
     if (og !== undefined) {
-      og = Number(og);
+      og = normU64(og);
       if (og > o) return 'a Prior Object ID Gap larger than the Object ID';
-      for (var k = o - og; k < o; k++) if (gs.objs.has(k)) return 'a Prior Object ID Gap covering object ' + g + ':' + k + ', already received';
-      if (og) addSpan(gs.objGaps, o - og, o - 1);
+      var oFrom = subU64(o, og);
+      var hit = gs.anyIn(oFrom, o);
+      if (hit !== null) return 'a Prior Object ID Gap covering object ' + g + ':' + hit + ', already received';
+      if (og) addSpan(gs.objGaps, oFrom, subU64(o, 1));
     }
     // § Prior Group ID Gap
     var gg = getProperty(props, PROPERTY.PRIOR_GROUP_ID_GAP);
     if (gg !== undefined) {
-      gg = Number(gg);
+      gg = normU64(gg);
       if (gg > g) return 'a Prior Group ID Gap larger than the Group ID';
       if (gs.groupGap !== undefined && gs.groupGap !== gg) return 'group ' + g + ' with two Prior Group ID Gaps';
       gs.groupGap = gg;
-      for (var x = g - gg; x < g; x++) {
-        var other = this._groups.get(x);
-        if (other && other.objs.size) return 'a Prior Group ID Gap covering group ' + x + ', already received';
-      }
-      if (gg) addSpan(this._groupGaps, g - gg, g - 1);
+      var gFrom = subU64(g, gg);
+      var covered = null;
+      this._groups.forEach(function (other, x) { if (covered === null && x >= gFrom && x < g && other.maxObj !== null) covered = x; });
+      if (covered !== null) return 'a Prior Group ID Gap covering group ' + covered + ', already received';
+      if (gg) addSpan(this._groupGaps, gFrom, subU64(g, 1));
     }
   } else if (status === OBJECT_STATUS.END_OF_GROUP) {
     // 4: nothing at or after this ID — not before it either, once received
-    var maxEog = maxKey(gs.objs);
+    var maxEog = gs.maxObj;
     if (maxEog !== null && maxEog >= o) return 'END_OF_GROUP at ' + g + ':' + o + ' below an object already received';
-    gs.final = gs.final === null ? o - 1 : Math.min(gs.final, o - 1);
+    var eogFinal = sub1(o);
+    gs.final = gs.final === null ? eogFinal : minU64(gs.final, eogFinal);
   } else if (status === OBJECT_STATUS.END_OF_TRACK) {
     // 5
     var self = this, above = false;
     this._groups.forEach(function (st, id) {
-      if (id > g && st.objs.size) above = true;
-      if (id === g) { var m = maxKey(st.objs); if (m !== null && m >= o) above = true; }
+      if (id > g && st.maxObj !== null) above = true;
+      if (id === g && st.maxObj !== null && st.maxObj >= o) above = true;
     });
     if (above) return 'END_OF_TRACK at ' + g + ':' + o + ' below an object already received';
-    this._trackEnd = { group: g, object: o - 1 };
+    this._trackEnd = { group: g, object: sub1(o) };
   }
 
-  gs.objs.set(o, { hash: hash, mode: mode, subgroup: sgId, priority: pri });
+  // § Object Datagram END_OF_GROUP: no larger Object ID exists in the group.
+  if (obj.datagram && obj.endOfGroup) {
+    if (gs.maxObj !== null && gs.maxObj > o) return 'END_OF_GROUP datagram at ' + g + ':' + o + ' below an object already received';
+    gs.final = gs.final === null ? o : minU64(gs.final, o);
+  }
+  if (sgId !== null) { var sgr = gs.subgroups.get(sgId); if (sgr.max === null || o > sgr.max) sgr.max = o; }
+  gs.record(o, { hash: hash, mode: mode, subgroup: sgId, priority: pri });
+  return null;
+};
+
+/**
+ * § Malformed Tracks 10: Locations `from`..`to` (inclusive, ascending;
+ * object Infinity = to the end of the group) signalled as not existing.
+ * `marked`: by an End of Non-Existent Range; false for an unmarked fetch
+ * gap, whose open group tail is not recorded (see above). The reason the
+ * track is malformed, or null.
+ */
+TrackValidator.prototype.nonexistent = function (from, to, marked) {
+  var self = this, why = null;
+  var g0 = normU64(from.group), g1 = normU64(to.group);
+  if (g1 < g0) return null;
+  // Already received inside the span?
+  this._groups.forEach(function (gs, id) {
+    if (why || id < g0 || id > g1) return;
+    var lo = id === g0 ? from.object : 0, hi = id === g1 ? to.object : Infinity;
+    if (!marked && id === g0 && lo > 0 && hi === Infinity) return;     // open tail, unmarked
+    gs.objs.forEach(function (e, oid) {
+      if (!why && oid >= lo && oid <= hi) why = 'object ' + id + ':' + oid + ' signalled as not existing after it was received';
+    });
+  });
+  if (why) return why;
+  // Record it.
+  var g0Next = addExact(g0, 1);
+  var limit = minU64(g1, g0Next);
+  for (var id = g0; id <= limit; id = addExact(id, 1)) {
+    var lo = id === g0 ? from.object : 0, hi = id === g1 ? to.object : Infinity;
+    if (lo === 0 && hi === Infinity) continue;                       // whole groups: below
+    if (hi === Infinity) {
+      if (marked) { var gs = this._group(id); var mf = sub1(lo); gs.final = gs.final === null ? mf : minU64(gs.final, mf); }
+      continue;
+    }
+    if (lo <= hi) addSpan(this._group(id).objGaps, lo, hi);
+  }
+  var wholeFrom = from.object === 0 ? g0 : g0Next;
+  var wholeTo = to.object === Infinity ? g1 : sub1(g1);
+  if (wholeFrom <= wholeTo) addSpan(this._groupGaps, wholeFrom, wholeTo);
+  if (g1 > g0Next && to.object !== Infinity && to.object >= 0) addSpan(this._group(g1).objGaps, 0, to.object);
+  return null;
+};
+
+/**
+ * § FETCH End of Group (0x80) / End of Track (0x81): `last` is the last
+ * Object of its Group, or of the Track. The reason, or null.
+ */
+TrackValidator.prototype.groupEnd = function (g, last) {
+  g = normU64(g); last = normU64(last);
+  var gs = this._group(g), m = gs.maxObj;
+  if (m !== null && m > last) return 'End of Group after ' + g + ':' + last + ' below object ' + g + ':' + m + ', already received';
+  gs.final = gs.final === null ? last : minU64(gs.final, last);
+  return null;
+};
+TrackValidator.prototype.trackEnd = function (g, last) {
+  g = normU64(g); last = normU64(last);
+  var why = this.groupEnd(g, last);
+  if (why) return why;
+  this._groups.forEach(function (st, id) { if (!why && id > g && st.maxObj !== null) why = 'End of Track after ' + g + ':' + last + ' below group ' + id + ', already received'; });
+  if (why) return why;
+  if (!this._trackEnd || g < this._trackEnd.group || (g === this._trackEnd.group && last < this._trackEnd.object)) {
+    this._trackEnd = { group: g, object: last };
+  }
   return null;
 };
 
 /** A subgroup stream ended with FIN after `last` (null = no object). */
 TrackValidator.prototype.subgroupEnd = function (g, sgId, last, endOfGroup) {
   if (last === null) return null;
-  g = Number(g); sgId = Number(sgId); last = Number(last);
+  g = normU64(g); sgId = normU64(sgId); last = normU64(last);
   var gs = this._group(g);
   var sg = gs.subgroups.get(sgId);
-  if (!sg) { sg = { priority: undefined, final: null }; gs.subgroups.set(sgId, sg); }
+  if (!sg) { sg = { priority: undefined, final: null, max: null }; gs.subgroups.set(sgId, sg); }
   if (sg.final !== null && sg.final !== last) return 'subgroup ' + g + ':' + sgId + ' ended twice with different final objects';
   sg.final = last;
-  var problem = null;
-  gs.objs.forEach(function (e, id) { if (e.subgroup === sgId && id > last) problem = 'an object after the end of subgroup ' + g + ':' + sgId; });
-  if (problem) return problem;
+  if (sg.max !== null && sg.max > last) return 'an object after the end of subgroup ' + g + ':' + sgId;
   if (endOfGroup) {
-    var m = maxKey(gs.objs);
+    var m = gs.maxObj;
     if (m !== null && m > last) return 'an object after the end of group ' + g;
-    gs.final = gs.final === null ? last : Math.min(gs.final, last);
+    gs.final = gs.final === null ? last : minU64(gs.final, last);
   }
   return null;
 };
-
-function maxKey(map) {
-  var m = null;
-  map.forEach(function (v, k) { if (m === null || k > m) m = k; });
-  return m;
-}
 
 function immutableBytes(props) {
   for (var i = 0; i < props.length; i++) if (props[i].type === PROPERTY.IMMUTABLE_PROPERTIES) return props[i].value;
@@ -3640,9 +4155,17 @@ function immutableBytes(props) {
 // The checks a Track / SharedAlias / Fetch runs (see TrackValidator).
 function checkObject(target, obj) {
   if (!target._validator) target._validator = new TrackValidator(target._session ? target._session._malformedWindow : 16);
+  // DEFAULT_PRIORITY resolves to the track's default (§ DEFAULT PUBLISHER
+  // PRIORITY), known once its Track Properties came.
+  var t = target instanceof SharedAlias ? target.members[0] : target;
+  target._validator.defaultPriority = t && t._propertiesKnown && t._propertiesKnown() ? defaultPublisherPriority(t.properties) : undefined;
   var why = target._validator.object(obj);
   if (why) { target._malformed(why); return false; }
   return true;
+}
+function validatorOf(target) {
+  if (!target._validator) target._validator = new TrackValidator(target._session ? target._session._malformedWindow : 16);
+  return target._validator;
 }
 function checkSubgroupEnd(target, g, sg, last, eog) {
   if (!target._validator) target._validator = new TrackValidator(target._session ? target._session._malformedWindow : 16);
@@ -3671,15 +4194,13 @@ function PartialObject(meta) {
   this.received = 0;
   this._ee = new EventEmitter();
   this._left = meta.payloadLength;
-  this._hash = 0x811c9dc5;          // fingerprint(), a part at a time
+  this._hash = new PayloadHash();   // fingerprint(), a part at a time
   this._over = false;
 }
 PartialObject.prototype.on = function (ev, fn) { this._ee.on(ev, fn); return this; };
 PartialObject.prototype.off = function (ev, fn) { this._ee.off(ev, fn); return this; };
 PartialObject.prototype._data = function (bytes) {
-  var h = this._hash;
-  for (var i = 0; i < bytes.length; i++) { h ^= bytes[i]; h = Math.imul(h, 0x01000193) >>> 0; }
-  this._hash = h;
+  this._hash.update(bytes);
   this._left -= bytes.length;
   this.received += bytes.length;
   this._ee.emit('data', bytes);
@@ -3699,7 +4220,7 @@ PartialObject.prototype._asObject = function () {
   var o = {};
   for (var k in this) if (Object.prototype.hasOwnProperty.call(this, k) && k.charAt(0) !== '_') o[k] = this[k];
   o.payload = null;
-  o._payloadHash = (this._hash ^ this.payloadLength) >>> 0;
+  o._payloadHash = this._hash.digest();
   return o;
 };
 
@@ -3778,18 +4299,25 @@ Track.prototype.off = function (event, fn) { this._ee.off(event, fn); return thi
 
 /**
  * Change the subscription (REQUEST_UPDATE). Same options as subscribe():
- * forward, priority, filter, params.  cb(err) when answered.
+ * paused (or forward), priority, filter, params.  cb(err) when answered.
  */
 Track.prototype.update = function (o, cb) {
   var s = this._session;
   o = o || {};
-  if (!this._established || this._closed) {
-    if (cb) later(cb, new Error('Track.update: subscription is not established'));
+  if (!this._established || this._closed || this._requestDone) {
+    if (cb) later(cb, new Error('Track.update: ' + (this._requestDone ? 'the publisher closed the request stream' : 'subscription is not established')));
     return this;
   }
   var filters = updateRangeFilters(this._rangeFilters, filterParams(o.rangeFilters, o.removeFilters));
-  var tooMany = s._filtersOverPeerLimit(filters);
+  var tooMany = s._filtersOverPeerLimit(filters.concat(o.fill && typeof o.fill === 'object' ? o.fill.rangeFilters || [] : []));
   if (tooMany) { if (cb) later(cb, requestError(REQUEST_ERROR.INVALID_FILTER, tooMany)); return this; }
+  // § NEW GROUP REQUEST: "A subscriber MUST NOT send this parameter in
+  // REQUEST_UPDATE if it has received the Track's Properties and they did
+  // not include the DYNAMIC_GROUPS Property with value 1."
+  if (o.newGroup !== undefined && o.newGroup !== false && this._propertiesReceived() && !this.dynamicGroups) {
+    if (cb) later(cb, new Error('Track.update: newGroup — the track does not declare DYNAMIC_GROUPS'));
+    return this;
+  }
   this._rangeFilters = filters;
   noteOptions(this, o);
   if (o.priority !== undefined) s._requestOrder(this._stream, o.priority);   // our request stream follows
@@ -3848,7 +4376,7 @@ Track.prototype.accept = function (o) {
 /** REQUEST_ERROR (default UNINTERESTED); its data is not read. */
 Track.prototype.reject = function (code, reason, o) {
   this._checkAnswer('reject');
-  var m = this._session._errorMessage(code === undefined ? REQUEST_ERROR.UNINTERESTED : code, reason, o, 'track', 'Track.reject()');
+  var m = this._session._errorMessage(code === undefined ? REQUEST_ERROR.UNINTERESTED : code, reason, o, 'track', 'Track.reject()', this);
   this._answered = true;
   this._closed = true;
   this._session._send(this._stream, buildMessage(m), true);
@@ -3866,23 +4394,43 @@ Track.prototype._checkAnswer = function (what) {
 /** true once the subscription is over (or was cancelled before the answer). */
 Object.defineProperty(Track.prototype, 'closed', { get: function () { return this._closed; } });
 
+/** false while the subscription is paused (PAUSED 1); see forward. */
+Object.defineProperty(Track.prototype, 'paused', { get: function () { return this.forward === false; },
+                                                set: function (v) { this.forward = !v; } });
+
+// Did the answer carry the Track Properties? Not when we asked for
+// INCLUDE_PROPERTIES 0 (our SUBSCRIBE, or the SUBSCRIBE_TRACKS a PUBLISH
+// answers).
+Track.prototype._propertiesReceived = function () {
+  var o = this._options || {}, v = this.via && this.via._options || {};
+  if (o.includeProperties === false || o.includeProperties === 0) return false;
+  if (this.via && (v.includeProperties === false || v.includeProperties === 0)) return false;
+  return true;
+};
+
+// Are the Track Properties in hand (for the defaults they carry)?
+Track.prototype._propertiesKnown = function () {
+  return (this._established || this._incoming) && this._propertiesReceived();
+};
+
 /** DYNAMIC_GROUPS: the publisher starts a group on request (requestNewGroup()). */
 Object.defineProperty(Track.prototype, 'dynamicGroups', { get: function () { return hasDynamicGroups(this.properties); } });
 
 /**
  * Ask the original publisher for a new group (REQUEST_UPDATE with
  * NEW_GROUP_REQUEST = the largest group known + 1, or 0). Refused here
- * when the track did not declare DYNAMIC_GROUPS 1 — the draft forbids
- * sending it then. cb(err).
+ * when we received the Track Properties and they did not declare
+ * DYNAMIC_GROUPS 1 — § NEW GROUP REQUEST forbids sending it then; with
+ * INCLUDE_PROPERTIES 0 the properties were not received, so it goes.
+ * cb(err).
  */
 Track.prototype.requestNewGroup = function (cb) {
-  if (!this.dynamicGroups) {
-    if (cb) later(cb, new Error('Track.requestNewGroup: the track does not declare DYNAMIC_GROUPS'));
-    return this;
-  }
   var known = this._maxGroup;
-  if (this.largest && (known === null || Number(this.largest.group) > known)) known = Number(this.largest.group);
-  return this.update({ newGroup: known === null ? 0 : known + 1 }, cb);
+  if (this.largest) {
+    var lg = normU64(this.largest.group);
+    if (known === null || lg > known) known = lg;
+  }
+  return this.update({ newGroup: known === null ? 0 : addExact(known, 1) }, cb);
 };
 
 /** Unsubscribe: cancel the request stream and stop reading its data. */
@@ -3940,10 +4488,12 @@ Track.prototype._fetchDescending = function (entry) {
 Track.prototype._fetchStart = function (entry) {
   var f = entry.fill;
   if (f && f.groups !== undefined) {
-    return this.largest ? { group: Math.max(0, Number(this.largest.group) + 1 - f.groups), object: 0 } : null;
+    if (!this.largest) return null;
+    var lg1 = addExact(normU64(this.largest.group), 1);
+    return { group: lg1 > f.groups ? subU64(lg1, f.groups) : 0, object: 0 };
   }
   if (f && f.filter && f.filter.startGroup !== undefined && f.filter.filterType !== LOCATION_FILTER.RELATIVE_START_GROUP) {
-    return { group: Number(f.filter.startGroup), object: Number(f.filter.startObject || 0) };
+    return { group: normU64(f.filter.startGroup), object: normU64(f.filter.startObject || 0) };
   }
   return { group: 0, object: 0 };
 };
@@ -3951,13 +4501,25 @@ Track.prototype._fetchStart = function (entry) {
 // The fill's stream ended: the unmarked tail up to Largest Object (as of
 // the response that started it), then 'fill'.
 Track.prototype._fetchStreamDone = function (entry, d) {
-  this._session._fetchTail(this, d, this.largest);
+  this._session._fetchTail(this, d, this._fetchEnd(entry));
   this._session._fetchTargets.delete(entry.requestId);
-  this._ee.emit('fill', null);
+  if (!this._closed) this._ee.emit('fill', null);
 };
 
-// The fill's last Location: Largest Object as of the response.
-Track.prototype._fetchEnd = function () { return this.largest; };
+// The fill's last Location: Largest Object as of the response — or, when
+// the fill's own filter ends before it (START_END_GROUP / START_END_OBJECT),
+// that end (§ Fill Semantics: the fill range is the filter's range, up to
+// Largest Object); a whole group's end is object Infinity. null when the
+// range is empty.
+Track.prototype._fetchEnd = function (entry) {
+  var f = entry && entry.fill;
+  if (f && f.groups === undefined && f.filter && this.largest) {
+    var r = resolveLocationFilter(f.filter, this.largest, true);
+    if (!r) return null;
+    return { group: normU64(r.end.group), object: r.end.object === null ? Infinity : normU64(r.end.object) };
+  }
+  return this.largest;
+};
 
 // The fill failed (its stream was reset); the subscription goes on.
 Track.prototype._fetchStreamFailed = function (entry, code) {
@@ -3996,6 +4558,14 @@ Track.prototype._onMessage = function (m) {
   if (!this._established && !this._incoming) {
     // First response to our SUBSCRIBE.
     if (m.type === MSG.SUBSCRIBE_OK) {
+      var badProps = propertyListProblem(m.properties, 'track');
+      if (badProps) {
+        // § Malformed Tracks 8, 9 in Track Properties: cancel the subscription.
+        var cbm = this._cb; this._cb = null;
+        this.close();
+        if (cbm) cbm(requestError(PUBLISH_DONE.MALFORMED_TRACK, 'malformed track: Track Properties: ' + badProps, 'publishDone'), null);
+        return;
+      }
       var unknownProp = s._unknownMandatory(m.properties, true);
       if (unknownProp !== null) {
         // § Mandatory to Understand Track Properties: cancel the subscription.
@@ -4012,38 +4582,44 @@ Track.prototype._onMessage = function (m) {
       return;
     }
     if (m.type === MSG.REQUEST_ERROR) {
+      var serr = s._requestFailed(m, this, 'track');      // may throw (a REDIRECT the session closes over): the callback stays
       this._closed = true;
       s._fin(this._stream);
-      this._callback(s._requestFailed(m, this, 'track'));
+      this._callback(serr);
       return;
     }
-    throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' before SUBSCRIBE_OK');
+    throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' before SUBSCRIBE_OK');
   }
 
   switch (m.type) {
     case MSG.REQUEST_OK:
     case MSG.REQUEST_ERROR: {
       if (!this._updates.length) {
-        throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'unexpected ' + MSG_NAMES[m.type]);
+        throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, 'unexpected ' + MSG_NAMES[m.type]);
       }
-      var u = this._updates.shift();
+      var uerr = null;
       if (m.type === MSG.REQUEST_OK) {
         checkParams(m.params, PARAMS_FOR.ok.update, 'REQUEST_UPDATE OK');
         checkNoProperties(m, 'REQUEST_UPDATE OK');
+      } else uerr = s._requestFailed(m, null, 'update');    // may throw: before the callback is taken
+      var u = this._updates.shift();
+      if (m.type === MSG.REQUEST_OK) {
         describeParams(m.params, this);
         if (u.filter !== undefined) { this._filter = u.filter; this._resolveFilter(); }
       }
       else s._fetchTargets.delete(u.requestId);
-      if (u.cb) u.cb(m.type === MSG.REQUEST_OK ? null : s._requestFailed(m, null, 'update'));
+      if (u.cb) u.cb(uerr);
       return;
     }
     case MSG.PUBLISH_STATE_NOTIFY:
       // The state now: Largest Object (always there when known) and the rest.
+      if (this._closed) return;                          // a PUBLISH we refused, or a subscription over
       describeParams(m.params, this);
       this._ee.emit('state', describeParams(m.params, { params: m.params }));
       return;
     case MSG.PUBLISH_DONE:
-      if (this._done) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'second PUBLISH_DONE');
+      if (this._done) throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, 'second PUBLISH_DONE');
+      if (this._closed) { this._done = { statusCode: m.statusCode }; return; }
       this._done = { statusCode: knownCode('publishDone', m.statusCode), streamCount: m.streamCount, reason: m.reason };
       if (this._done.statusCode !== m.statusCode) this._done.receivedCode = m.statusCode;
       this._checkStreamCount();
@@ -4051,7 +4627,7 @@ Track.prototype._onMessage = function (m) {
       this._maybeFinish();
       return;
   }
-  throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' is not valid on a subscription');
+  throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' is not valid on a subscription');
 };
 
 Track.prototype._callback = function (err) {
@@ -4070,6 +4646,9 @@ Track.prototype._peerFin = function () {
   }
   // Responder finished: answer with our FIN (§ Graceful Request Stream Closure).
   s._fin(this._stream);
+  // No answer to an update can come any more.
+  this._requestDone = true;
+  this._failUpdates('the publisher closed the request stream');
   if (!this._done && !this._closed) {
     // FIN without PUBLISH_DONE on an established subscription: failed.
     this._ee.emit('error', SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'subscription stream closed without PUBLISH_DONE'));
@@ -4104,9 +4683,12 @@ Track.prototype._peerCancelled = function (how, code) {
 };
 
 Track.prototype._sessionClosed = function (info) {
-  if (!this._established && this._cb) {
+  // Still waiting for its callback — also when the answer itself closed the
+  // session (DUPLICATE_TRACK_ALIAS): it hears why.
+  if (this._cb) {
     this._closed = true;
     this._callback(SessionError(info.code, 'session closed'));
+    this._failUpdates('the session closed');
     return;
   }
   if (!this._closed) { this._closed = true; this._finish(); }
@@ -4124,7 +4706,7 @@ Track.prototype._resolveFilter = function () {
 var SEEN_KEPT = 1024;
 
 Track.prototype._wants = function (obj) {
-  if (this._filterRange && !inLocationRange(this._filterRange, Number(obj.groupId), Number(obj.objectId))) return false;
+  if (this._filterRange && !inLocationRange(this._filterRange, normU64(obj.groupId), normU64(obj.objectId))) return false;
   if (this._rangeFilters && this._rangeFilters.length) {
     var e = { subgroupId: obj.datagram ? null : obj.subgroupId, objectId: obj.objectId,
               publisherPriority: obj.publisherPriority, properties: obj.properties };
@@ -4175,18 +4757,33 @@ function sameTrack(a, b) {
   return namespaceKey(a.namespace, a.name) === namespaceKey(b.namespace, b.name);
 }
 
-// § Malformed Tracks: cancel the subscription, tell the application.
+// § Malformed Tracks: cancel the subscription, tell the application —
+// and every other subscription or fetch of that Track from this publisher.
 Track.prototype._malformed = function (why) {
   if (this._closed) return;
   this._ee.emit('error', requestError(PUBLISH_DONE.MALFORMED_TRACK, 'malformed track: ' + why, 'publishDone'));
   this.close();
+  this._session._malformedTrack(this, why);
+};
+
+// § Malformed Tracks: "it MUST cancel any corresponding subscription or
+// fetches for that Track from that publisher" — the same Full Track Name
+// in this session (our SUBSCRIBEs and FETCHes, the peer's PUBLISHes).
+MoqtSession.prototype._malformedTrack = function (origin, why) {
+  if (this._closed) return;
+  var streams = this._streams, list = [];
+  Object.keys(streams).forEach(function (sid) {
+    var r = streams[sid].request;
+    if (r && r !== origin && (r instanceof Track || r instanceof Fetch) && !r._closed && list.indexOf(r) < 0 && sameTrack(r, origin)) list.push(r);
+  });
+  for (var i = 0; i < list.length; i++) list[i]._malformed(why);
 };
 
 Track.prototype._receive = function (obj) {
   if (this._closed) return;
-  var g = Number(obj.groupId);
+  var g = normU64(obj.groupId);
   if (this._maxGroup === null || g > this._maxGroup) this._maxGroup = g;
-  var loc = { group: g, object: Number(obj.objectId) };
+  var loc = { group: g, object: normU64(obj.objectId) };
   if (!this._lastLoc || cmpLoc(loc, this._lastLoc) > 0) this._lastLoc = loc;   // what came, at most (Migration)
   if (this._backlog) { this._backlog.push(obj); return; }
   this._ee.emit('object', obj);
@@ -4195,22 +4792,40 @@ Track.prototype._receive = function (obj) {
 // An object arriving in parts (partialObjects): 'objectStart'.
 Track.prototype._receiveStart = function (po) {
   if (this._closed) return;
-  var g = Number(po.groupId);
+  var g = normU64(po.groupId);
   if (this._maxGroup === null || g > this._maxGroup) this._maxGroup = g;
-  var loc = { group: g, object: Number(po.objectId) };
+  var loc = { group: g, object: normU64(po.objectId) };
   if (!this._lastLoc || cmpLoc(loc, this._lastLoc) > 0) this._lastLoc = loc;
   this._ee.emit('objectStart', po);
 };
 Track.prototype._partialFor = function () { return !!this._partial && this._established && !this._backlog && !this._closed; };
 
+// The objects held for this subscription before it was established, and
+// what arrived since: the ones that came for an unknown alias (_raw) and
+// subgroup streams that ended meanwhile (_fin) are checked now (§ Malformed
+// Tracks), every entry in arrival order.
 Track.prototype._flushBacklog = function () {
   var list = this._backlog;
   if (!list) return;
-  for (var i = 0; i < list.length && !this._closed; i++) {
-    if (list[i]._range) this._ee.emit('range', list[i]._range);
-    else this._ee.emit('object', list[i]);
-  }
   this._backlog = null;
+  this._backlogRaw = false;
+  for (var i = 0; i < list.length && !this._closed; i++) {
+    var e = list[i];
+    if (e._range) this._ee.emit('range', e._range);
+    else if (e._raw) {
+      if (!checkObject(this, e._raw)) return;
+      gapRanges(this, e._raw);
+      this._receive(e._raw);
+    } else if (e._fin) {
+      var f = e._fin;
+      if (!checkSubgroupEnd(this, f.groupId, f.subgroupId, f.last, f.endOfGroup)) return;
+      if (f.endOfGroup && f.last !== null && f.last < U64_MAX) {
+        var bfg = normU64(f.groupId);
+        this._range('nonexistent', { group: bfg, object: addExact(f.last, 1) }, { group: bfg, object: Infinity });
+      }
+    }
+    else this._ee.emit('object', e);
+  }
   this._maybeFinish();
 };
 
@@ -4268,9 +4883,18 @@ Track.prototype._stopData = function () {
   this._openData.clear();
 };
 
+// REQUEST_UPDATEs still unanswered when the subscription ends: their
+// callbacks hear it.
+Track.prototype._failUpdates = function (why) {
+  var u = this._updates;
+  this._updates = [];
+  for (var i = 0; i < u.length; i++) if (u[i].cb) later(u[i].cb, new Error('Track.update: ' + why));
+};
+
 Track.prototype._finish = function () {
   if (this._finished) return;
   this._finished = true;
+  this._failUpdates('the subscription ended');
   if (this._doneTimer) { clearTimeout(this._doneTimer); this._doneTimer = null; }
   var targets = this._session._fetchTargets;
   var self = this;
@@ -4311,7 +4935,36 @@ MoqtSession.prototype._dataWrite = function (st, chunks, at) {
   st.outq.push({ chunks: chunks, bytes: bytes, at: at, fin: false });
   this._bufferedBytes += bytes;
   st.writer._buffer(bytes);
+  if (at !== null && !st.expiryTimer) this._armExpiry(st);
   if (this._maxBuffered && this._bufferedBytes > this._maxBuffered) this._shedLater();
+};
+
+// § Delivery Timeouts: objects waiting on a blocked stream expire while it
+// stays blocked — a timer for the oldest queued object, not only a check
+// when the stream drains — so expired objects never pile up.
+MoqtSession.prototype._armExpiry = function (st) {
+  var limit = st.writer._objectTimeout(st);
+  if (!limit || !st.outq) return;
+  var head = null;
+  for (var i = 0; i < st.outq.length && !head; i++) if (st.outq[i].at !== null && st.outq[i].bytes) head = st.outq[i];
+  if (!head) return;
+  var self = this;
+  st.expiryTimer = setTimeout(function () {
+    st.expiryTimer = null;
+    if (self._closed || st.resetSent || !st.outq) return;
+    var lim = st.writer._objectTimeout(st);
+    for (var j = 0; j < st.outq.length; j++) {
+      var e = st.outq[j];
+      if (e.at === null || !e.bytes) continue;
+      if (lim && now() - e.at > lim) {
+        st.writer._expired(st);
+        self._reset(st, STREAM_RESET.DELIVERY_TIMEOUT);
+        return;
+      }
+      break;
+    }
+    self._armExpiry(st);
+  }, Math.max(0, head.at + limit - now()) + 1);
 };
 
 // § Resource Exhaustion: "the publisher ... MUST cancel a stream,
@@ -4327,15 +4980,15 @@ MoqtSession.prototype._shedLater = function () {
   later(function () { self._shedPending = false; self._shed(); });
 };
 MoqtSession.prototype._shed = function () {
-  var streams = this._streams;
-  while (!this._closed && this._maxBuffered && this._bufferedBytes > this._maxBuffered) {
-    var victim = null;
-    Object.keys(streams).forEach(function (sid) {
-      var x = streams[sid];
-      if (!x.outq || x.resetSent || !x.outq.some(function (e) { return e.bytes > 0; })) return;
-      if (!victim || x.sendOrder < victim.sendOrder) victim = x;
-    });
-    if (!victim) return;
+  if (this._closed || !this._maxBuffered || this._bufferedBytes <= this._maxBuffered) return;
+  // The candidates once, lowest send order first (ties: the older stream),
+  // instead of a scan of every stream per reset.
+  var streams = this._streams, list = [];
+  Object.keys(streams).forEach(function (sid) { if (streams[sid].outq) list.push(streams[sid]); });
+  list.sort(function (a, b) { return a.sendOrder - b.sendOrder || a.sid - b.sid; });
+  for (var i = 0; i < list.length && !this._closed && this._bufferedBytes > this._maxBuffered; i++) {
+    var victim = list[i];
+    if (!victim.outq || victim.resetSent || !victim.outq.some(function (e) { return e.bytes > 0; })) continue;
     if (victim.writer instanceof TrackWriter) {
       victim.writer._expired(victim);
       this._reset(victim, STREAM_RESET.EXCESSIVE_LOAD);
@@ -4392,6 +5045,7 @@ MoqtSession.prototype._dropQueue = function (st) {
 
 MoqtSession.prototype._queueEmptied = function (st) {
   st.outq = null;
+  if (st.expiryTimer) { clearTimeout(st.expiryTimer); st.expiryTimer = null; }
   st.writer._streamFlushed(st);
   this._forget(st);
 };
@@ -4479,6 +5133,8 @@ function TrackWriter(session, st, namespace, name, isPublish) {
   this._trackEnded = false;          // END_OF_TRACK written
   this._groupRanks = new Map();      // groupId → rank, for groups with open streams
   this._nextRank = 1;                // rank 0 is the fill's (see _fillOrder)
+  this._rankedMax = null;            // the largest Group ID ranked
+  this._byGroup = new Map();         // groupId → Map(key → subgroup) of the open subgroups
   this._newestGroup = null;
   this._queued = new Set();          // data streams with a non-empty queue
   this._fills = new Set();           // FetchWriters of fills not yet finished
@@ -4489,6 +5145,7 @@ function TrackWriter(session, st, namespace, name, isPublish) {
   this._largest = null;              // largest Location written (or told, at accept)
   this._buffered = 0;
   this.streamCount = 0;
+  this.droppedDatagrams = 0;         // too large for this session's datagrams (§ Datagrams)
   this._answered = isPublish;        // a SUBSCRIBE from the peer waits for accept()/reject()
   this._ownUpdates = [];             // callbacks of our REQUEST_UPDATEs of a PUBLISH
   this._heldUpdates = isPublish ? null : [];
@@ -4499,8 +5156,10 @@ TrackWriter.prototype.on = function (event, fn) { this._ee.on(event, fn); return
 TrackWriter.prototype.off = function (event, fn) { this._ee.off(event, fn); return this; };
 
 Object.defineProperty(TrackWriter.prototype, 'alias', { get: function () { return this._alias; } });
-/** false while the subscriber has paused the subscription (FORWARD 0). */
+/** false while the subscriber has paused the subscription (PAUSED 1). */
 Object.defineProperty(TrackWriter.prototype, 'forward', { get: function () { return this._forward; } });
+/** true while the subscriber has paused the subscription (PAUSED 1). */
+Object.defineProperty(TrackWriter.prototype, 'paused', { get: function () { return !this._forward; } });
 /** Bytes of objects waiting inside the session for a blocked stream. */
 Object.defineProperty(TrackWriter.prototype, 'bufferedAmount', { get: function () { return this._buffered; } });
 
@@ -4531,12 +5190,15 @@ TrackWriter.prototype.accept = function (o) {
   if (o.expires !== undefined) params.push({ type: PARAM.EXPIRES, value: o.expires });
   if (o.largest) params.push({ type: PARAM.LARGEST_OBJECT, value: o.largest });
   var props = this._trackProperties(o.properties);
-  var notUnderstood = s._unknownMandatory(props, false);
-  if (notUnderstood !== null) {
+  var badProps = propertyListProblem(props, 'track');
+  if (badProps) { this._answered = false; throw new Error('TrackWriter.accept(): Track Properties: ' + badProps); }
+  var notUnderstood = s._unknownMandatoryList(props, false);
+  if (notUnderstood.length) {
     // § Mandatory to Understand Track Properties: the subscriber cannot
-    // process this track — refuse instead (SHOULD).
+    // process this track — refuse instead (SHOULD), naming each property.
     this._answered = false;
-    this.reject(REQUEST_ERROR.UNSUPPORTED_EXTENSION, 'the peer does not support track property 0x' + notUnderstood.toString(16));
+    this.reject(REQUEST_ERROR.UNSUPPORTED_EXTENSION, 'the peer does not support track property 0x' + notUnderstood[0].toString(16),
+                { unsupportedProperties: notUnderstood });
     return this;
   }
   this._dynamicGroups = hasDynamicGroups(props);
@@ -4554,7 +5216,7 @@ TrackWriter.prototype.accept = function (o) {
 /** REQUEST_ERROR (default DOES_NOT_EXIST). */
 TrackWriter.prototype.reject = function (code, reason, o) {
   this._checkAnswer('reject');
-  var m = this._session._errorMessage(code === undefined ? REQUEST_ERROR.DOES_NOT_EXIST : code, reason, o, 'track', 'TrackWriter.reject()');
+  var m = this._session._errorMessage(code === undefined ? REQUEST_ERROR.DOES_NOT_EXIST : code, reason, o, 'track', 'TrackWriter.reject()', this);
   this._answered = true;
   this._closed = true;
   this._heldUpdates = null;
@@ -4607,7 +5269,7 @@ TrackWriter.prototype._configure = function (o) {
     throw new TypeError('TrackWriter: groupOrder must be GROUP_ORDER.ASCENDING or DESCENDING');
   }
   if (o.delivery) this._delivery = o.delivery;
-  if (o.priority !== undefined) this._publisherPriority = o.priority;
+  if (o.priority !== undefined) { this._publisherPriority = o.priority; this._priorityGiven = true; }
   if (o.groupOrder !== undefined) this._publisherGroupOrder = o.groupOrder;
   if (o.maxBufferedBytes !== undefined) this._maxBuffered = o.maxBufferedBytes;
   if (o.objectDeliveryTimeout) this._pubObjectTimeout = o.objectDeliveryTimeout;
@@ -4629,6 +5291,17 @@ TrackWriter.prototype._trackProperties = function (appProps) {
   if (this._pubSubgroupTimeout) p.push({ type: PROPERTY.SUBGROUP_DELIVERY_TIMEOUT, value: this._pubSubgroupTimeout });
   if (this._publisherPriority !== DEFAULT_PRIORITY) p.push({ type: PROPERTY.DEFAULT_PUBLISHER_PRIORITY, value: this._publisherPriority });
   if (this._publisherGroupOrder !== undefined) p.push({ type: PROPERTY.DEFAULT_PUBLISHER_GROUP_ORDER, value: this._publisherGroupOrder });
+  // What the application's own properties declare (no option said
+  // otherwise) is what the writer does too: the priority objects inherit
+  // (datagrams, subgroup headers, fills) and the group order of the fill.
+  if (!this._priorityGiven) {
+    var dp = getProperty(p, PROPERTY.DEFAULT_PUBLISHER_PRIORITY);
+    if (dp !== undefined) this._publisherPriority = Number(dp);
+  }
+  if (this._publisherGroupOrder === undefined) {
+    var dgo = getProperty(p, PROPERTY.DEFAULT_PUBLISHER_GROUP_ORDER);
+    if (dgo !== undefined) this._publisherGroupOrder = Number(dgo);
+  }
   return p;
 };
 
@@ -4659,7 +5332,7 @@ TrackWriter.prototype._ascending = function () {
 
 TrackWriter.prototype._noteLargest = function (l) {
   if (!l) return;
-  var g = Number(l.group), o = Number(l.object);
+  var g = normU64(l.group), o = normU64(l.object);
   if (!this._largest || g > this._largest.group || (g === this._largest.group && o > this._largest.object)) {
     this._largest = { group: g, object: o };
   }
@@ -4672,7 +5345,7 @@ TrackWriter.prototype._resolveRange = function () {
 };
 
 TrackWriter.prototype._passes = function (obj) {
-  if (this._range && !inLocationRange(this._range, Number(obj.groupId), Number(obj.objectId))) return false;
+  if (this._range && !inLocationRange(this._range, normU64(obj.groupId), normU64(obj.objectId))) return false;
   if (!this._rangeFilters.length) return true;
   var sg = this._delivery === 'datagram' ? null : (obj.subgroupId || 0);
   return rangeFiltersPass(this._rangeFilters, { subgroupId: sg, objectId: obj.objectId, priority: obj.priority,
@@ -4721,10 +5394,34 @@ TrackWriter.prototype._reprioritize = function () {
   if (this._stream) this._session._requestOrder(this._stream, this._subscriberPriority);
 };
 
+// § Priorities: groups are scheduled by Group ID in the group order —
+// ranks follow Group IDs (see dataSendOrder).
 TrackWriter.prototype._rankOf = function (groupId) {
-  var r = this._groupRanks.get(groupId);
-  if (r === undefined) { r = this._nextRank++; this._groupRanks.set(groupId, r); }
-  return r;
+  var g = normU64(groupId);
+  var r = this._groupRanks.get(g);
+  if (r !== undefined) return r;
+  var compact = this._nextRank >= GROUP_RANK_SPAN - 1;
+  this._groupRanks.set(g, compact ? 0 : this._nextRank++);
+  var older = this._rankedMax !== null && g < this._rankedMax;
+  if (this._rankedMax === null || g > this._rankedMax) this._rankedMax = g;
+  if (!older && !compact) return this._groupRanks.get(g);
+  // An older group than one ranked before: the open groups' ranks are
+  // handed out again in Group ID order (the same ranks, so streams that
+  // already ended keep their place). Out of ranks: renumbered from 1.
+  var ids = Array.from(this._groupRanks.keys()).sort(cmpU64);
+  var ranks = compact ? ids.map(function (x, i) { return i + 1; })
+    : ids.map(function (x) { return this._groupRanks.get(x); }, this).sort(function (a, b) { return a - b; });
+  for (var i = 0; i < ids.length; i++) this._groupRanks.set(ids[i], ranks[i]);
+  if (compact) this._nextRank = ids.length + 1;
+  var self = this, ee = this._session._ee;
+  this._subgroups.forEach(function (sg) {
+    var nr = self._groupRanks.get(sg.group);
+    if (nr === sg.rank) return;
+    sg.rank = nr;
+    sg.st.sendOrder = self._orderFor(sg);
+    ee.emit('stream_priority', sg.st.sid, sg.st.sendOrder);
+  });
+  return this._groupRanks.get(g);
 };
 
 /**
@@ -4762,9 +5459,11 @@ var FIT_DATAGRAM_SIZE = 1100;
 TrackWriter.prototype._datagramBytes = function (obj, groupId) {
   var dp = obj.priority !== undefined ? obj.priority : this._publisherPriority;
   var status = obj.status === undefined ? OBJECT_STATUS.NORMAL : obj.status;
+  // DEFAULT_PRIORITY flag: the track's priority (§ Object Datagram), so the
+  // byte goes only when the object's differs from it.
   return buildDatagram({
     trackAlias: this._alias, groupId: groupId, objectId: obj.objectId,
-    publisherPriority: dp === DEFAULT_PRIORITY ? undefined : dp, properties: obj.properties,
+    publisherPriority: dp === this._publisherPriority ? undefined : dp, properties: obj.properties,
     status: status === OBJECT_STATUS.NORMAL ? undefined : status,
     endOfGroup: obj.endOfGroup, payload: obj.payload,
   });
@@ -4774,7 +5473,7 @@ TrackWriter.prototype._write = function (obj, partial) {
   var s = this._session;
   if (!this._answered && !this._closed) throw new Error('TrackWriter.write(): accept() first');
   if (this._closed || this._closing || s._closed || !this._established) return false;
-  var groupId = obj.groupId;
+  var groupId = normU64(obj.groupId);
   // § Objects: the Delivery Mode is the object's — obj.datagram, else the
   // writer's default (accept({ delivery })). 'fit': a datagram if it fits
   // in one on this transport, else the subgroup's stream — the original
@@ -4790,21 +5489,29 @@ TrackWriter.prototype._write = function (obj, partial) {
       if (dg.length > (s._maxDatagramSize || FIT_DATAGRAM_SIZE)) { asDatagram = false; dg = null; }
     }
   }
-  var subgroupId = obj.subgroupId || 0;
+  var subgroupId = obj.subgroupId === undefined ? 0 : normU64(obj.subgroupId);
   var key = asDatagram ? groupId + ':d' : groupId + ':' + subgroupId;
   var bad = propertyListProblem(obj.properties);
   if (bad) throw new Error('TrackWriter.write(): ' + bad);
+  var status = obj.status === undefined ? OBJECT_STATUS.NORMAL : obj.status;
+  // Largest Object (REQUEST_UPDATE_OK, PUBLISH_STATE_NOTIFY): every object
+  // published, sent to this subscriber or not; a status is not an object.
+  if (status === OBJECT_STATUS.NORMAL) this._noteLargest({ group: groupId, object: obj.objectId });
   if (!this._forward) {
     // § Closing Subgroup Streams: an object left out while paused makes
     // its subgroup incomplete — it may not be FINed or reopened later.
     if (!asDatagram) this._markEnded(key);
+    // A newer group ends the older ones here too (one number for all of
+    // them instead of a mark per subgroup).
+    if (this._endGroupsOnNewer && (this._newestGroup === null || groupId > this._newestGroup)) {
+      if (this._newestGroup !== null) this._finGroupsBefore(groupId);
+      this._newestGroup = groupId;
+    }
     return partial ? null : false;
   }
   if (this._trackEnded || this._isEnded(groupId, key)) return partial ? null : false;
   var open = this._subgroups.get(key);
   if (open && open.partial) throw new Error('TrackWriter.write(): subgroup ' + key + ' is in the middle of an object sent in parts');
-  var status = obj.status === undefined ? OBJECT_STATUS.NORMAL : obj.status;
-  this._noteLargest({ group: groupId, object: obj.objectId });
   // An object outside the subscriber's own filters is not sent — and not
   // a refusal: the subscriber asked for exactly that (returns true).
   if (!this._passes(obj)) return partial ? null : true;
@@ -4823,9 +5530,14 @@ TrackWriter.prototype._write = function (obj, partial) {
     var dt = timeoutOverrides({}, obj.properties);
     var maxAge = minTimeout(this._objectTimeout(dt), this._subgroupTimeout(dt));
     if (!dg) dg = this._datagramBytes(obj, groupId);
-    // A datagram is one packet: an object that does not fit cannot go so.
+    // § Datagrams: "When the total size is larger than the maximum datagram
+    // size for the session, the Object will be dropped without any explicit
+    // notification" — never sent on a stream instead (its Delivery Mode is
+    // the object's). Counted in droppedDatagrams.
     if (s._maxDatagramSize && dg.length > s._maxDatagramSize) {
-      throw new Error('TrackWriter.write(): a datagram of ' + dg.length + ' bytes, over the ' + s._maxDatagramSize + ' the transport allows');
+      this.droppedDatagrams++;
+      this._afterStatus(status, groupId);
+      return true;
     }
     s._ee.emit('datagram', dg, maxAge || 0);
     this._afterStatus(status, groupId);
@@ -4846,14 +5558,22 @@ TrackWriter.prototype._write = function (obj, partial) {
                    // § Subgroups: FIRST_OBJECT only when this stream starts with the
                    // first object ever published in the subgroup — obj.first says so
                    // (TrackPublisher sets it); object 0 of a group always is.
-                   firstObject: obj.first !== undefined ? !!obj.first : Number(obj.objectId) === 0 };
+                   firstObject: obj.first !== undefined ? !!obj.first : normU64(obj.objectId) === 0 };
     sg = { st: null, header: header, prev: null, group: groupId, rank: this._rankOf(groupId) };
     var st = s._openLocal('uni', 'subgroup', this._orderFor(sg));
     st.writer = this;
     st.key = key;
-    timeoutOverrides(st, obj.properties);
+    // § SUBGROUP_DELIVERY_TIMEOUT / OBJECT_DELIVERY_TIMEOUT: an override is
+    // the subgroup's first object's ("ignored on any other object"). A
+    // stream opened by a later object takes what the first one said
+    // (obj.subgroupFirstProperties — TrackPublisher gives it), else none.
+    var firstHere = obj.first !== undefined ? !!obj.first : normU64(obj.objectId) === 0;
+    timeoutOverrides(st, firstHere ? obj.properties : (obj.subgroupFirstProperties || []));
     sg.st = st;
     this._subgroups.set(key, sg);
+    var inGroup = this._byGroup.get(groupId);
+    if (!inGroup) { inGroup = new Map(); this._byGroup.set(groupId, inGroup); }
+    inGroup.set(key, sg);
     this.streamCount++;
     var hb = buildSubgroupHeader(header);
     st.headerLen = hb.length;
@@ -4937,7 +5657,7 @@ ObjectSink.prototype.abort = function (code) {
 // END_OF_TRACK nothing more at all.
 TrackWriter.prototype._afterStatus = function (status, groupId) {
   if (status === OBJECT_STATUS.END_OF_GROUP) {
-    this._endedGroups.add(Number(groupId));
+    this._endedGroups.add(normU64(groupId));
     if (this._endedGroups.size > ENDED_GROUPS_KEPT) this._endedGroups.delete(this._endedGroups.values().next().value);
   } else if (status === OBJECT_STATUS.END_OF_TRACK) {
     this._trackEnded = true;
@@ -4946,11 +5666,10 @@ TrackWriter.prototype._afterStatus = function (status, groupId) {
 
 /** FIN every open stream of this group (after whatever is still queued); the group is over. */
 TrackWriter.prototype.endGroup = function (groupId) {
-  var self = this;
-  this._subgroups.forEach(function (sg, key) {
-    if (sg.group === groupId) self._endSubgroup(key, sg);
-  });
-  this._endedGroups.add(Number(groupId));
+  var g = normU64(groupId);
+  var self = this, inGroup = this._byGroup.get(g);
+  if (inGroup) Array.from(inGroup.entries()).forEach(function (e) { self._endSubgroup(e[0], e[1]); });
+  this._endedGroups.add(g);
   if (this._endedGroups.size > ENDED_GROUPS_KEPT) this._endedGroups.delete(this._endedGroups.values().next().value);
 };
 
@@ -4969,13 +5688,13 @@ TrackWriter.prototype._finGroupsBefore = function (groupId) {
 // paused, timed out, STOP_SENDING) the subgroup is over for this
 // subscription; later writes to it are refused (false).
 TrackWriter.prototype._isEnded = function (groupId, key) {
-  var g = Number(groupId);
+  var g = normU64(groupId);
   return (this._endedBelow !== null && g < this._endedBelow) || this._endedGroups.has(g) || this._ended.has(key);
 };
 
 TrackWriter.prototype._markEnded = function (key) {
   if (this._ended.has(key)) return;
-  this._ended.set(key, Number(key.split(':')[0]));
+  this._ended.set(key, normU64(BigInt(key.split(':')[0])));
 };
 
 // Reset open subgroup streams (all, or those `which` picks): they will
@@ -4993,9 +5712,11 @@ TrackWriter.prototype._dropSubgroup = function (key, sg) {
   if (sg.partial) { sg.partial._dead = true; sg.partial = null; }   // the object will not complete
   this._markEnded(key);
   this._subgroups.delete(key);
-  var stillOpen = false;
-  this._subgroups.forEach(function (o) { if (o.group === sg.group) stillOpen = true; });
-  if (!stillOpen) this._groupRanks.delete(sg.group);
+  var inGroup = this._byGroup.get(sg.group);
+  if (inGroup) {
+    inGroup.delete(key);
+    if (!inGroup.size) { this._byGroup.delete(sg.group); this._groupRanks.delete(sg.group); }
+  }
   this._session._forget(sg.st);
 };
 
@@ -5049,16 +5770,32 @@ TrackWriter.prototype.close = function (statusCode, reason) {
     this._resetSubgroups(STREAM_RESET.TOO_FAR_BEHIND);
     this._queued.forEach(function (st) { s._reset(st, STREAM_RESET.TOO_FAR_BEHIND); });
   } else {
-    this._resetSubgroups(STREAM_RESET.CANCELLED);
+    // § Stream Reset Error Codes: the stream code of the same meaning.
+    this._resetSubgroups(streamCodeFor(code));
   }
   this._closing = { statusCode: code, reason: reason || '' };
   // A fill the application finished (close()) goes out whole; one still
   // being written is cut short — reset, since a FIN would say it is
   // complete (§ Opening and Closing Fill Fetch Streams). PUBLISH_DONE
   // waits for both.
-  this._fills.forEach(function (f) { if (!f._finished) f._abort(STREAM_RESET.CANCELLED); });
+  var fillCode = code === PUBLISH_DONE.TRACK_ENDED ? STREAM_RESET.CANCELLED : streamCodeFor(code);
+  this._fills.forEach(function (f) { if (!f._finished) f._abort(fillCode); });
   if (this._closing && this._queued.size === 0 && this._fills.size === 0) this._sendDone();
 };
+
+// The stream reset code that says what a PUBLISH_DONE code says, where
+// § Stream Reset Error Codes has one; CANCELLED otherwise.
+function streamCodeFor(doneCode) {
+  switch (doneCode) {
+    case PUBLISH_DONE.INTERNAL_ERROR: return STREAM_RESET.INTERNAL_ERROR;
+    case PUBLISH_DONE.GOING_AWAY: return STREAM_RESET.GOING_AWAY;
+    case PUBLISH_DONE.TOO_FAR_BEHIND: return STREAM_RESET.TOO_FAR_BEHIND;
+    case PUBLISH_DONE.EXPIRED_AUTH_TOKEN: return STREAM_RESET.EXPIRED_AUTH_TOKEN;
+    case PUBLISH_DONE.EXCESSIVE_LOAD: return STREAM_RESET.EXCESSIVE_LOAD;
+    case PUBLISH_DONE.MALFORMED_TRACK: return STREAM_RESET.MALFORMED_TRACK;
+  }
+  return STREAM_RESET.CANCELLED;
+}
 
 // § Fill Semantics: one fetch stream carrying the fill range, named by the
 // SUBSCRIBE's Request ID, counted in PUBLISH_DONE's Stream Count. Its
@@ -5105,6 +5842,7 @@ TrackWriter.prototype._sendDone = function () {
   var c = this._closing;
   this._closing = null;
   this._closed = true;
+  this._failOwnUpdates();
   if (this._established) {
     s._send(this._stream, buildMessage({ type: MSG.PUBLISH_DONE,
       statusCode: c.statusCode, streamCount: this.streamCount, reason: c.reason }), true);
@@ -5133,11 +5871,23 @@ TrackWriter.prototype.update = function (o, cb) {
   return this;
 };
 
-/** Tell the subscriber about a state change (PUBLISH_STATE_NOTIFY). */
+/**
+ * Tell the subscriber about a state change (PUBLISH_STATE_NOTIFY), after
+ * accept() (SUBSCRIBE_OK is the first message on the stream). o.paused
+ * reports that the subscription is paused at the publisher (§ PAUSED) —
+ * and pauses this writer, as the subscriber's PAUSED would: nothing is
+ * sent while paused.
+ */
 TrackWriter.prototype.notify = function (o) {
-  if (this._closed) return;
+  o = o || {};
+  if (this._closed || this._closing) return;
+  if (!this._established) throw new Error('TrackWriter.notify(): accept() first — SUBSCRIBE_OK comes before PUBLISH_STATE_NOTIFY');
   var params = [];
-  if (o.forward !== undefined) params.push({ type: PARAM.FORWARD, value: o.forward ? 1 : 0 });
+  var paused = pausedOption(o, 'TrackWriter.notify');
+  if (paused !== undefined) {
+    params.push({ type: PARAM.PAUSED, value: paused ? 1 : 0 });
+    this._applySubscriber({ forward: !paused }, false);
+  }
   // § PUBLISH_STATE_NOTIFY: LARGEST_OBJECT "MUST" be in it, if known.
   var largest = o.largest || this._largest;
   if (largest) params.push({ type: PARAM.LARGEST_OBJECT, value: largest });
@@ -5152,10 +5902,10 @@ TrackWriter.prototype._onMessage = function (m) {
       if (!this._isPublish) break;
       if (this._accepted) {
         // The answer to our own REQUEST_UPDATE of the PUBLISH.
-        var pu = this._ownUpdates.shift();
-        if (!pu) break;
+        if (!this._ownUpdates.length) break;
         checkParams(m.params, PARAMS_FOR.ok.update, 'REQUEST_UPDATE OK');
         checkNoProperties(m, 'REQUEST_UPDATE OK');
+        var pu = this._ownUpdates.shift();
         noteExpires(this, m.params);
         pu(null);
         return;
@@ -5164,18 +5914,24 @@ TrackWriter.prototype._onMessage = function (m) {
       checkNoProperties(m, 'PUBLISH_OK');
       this._accepted = true;
       noteExpires(this, m.params);
-      this._ee.emit('ok', m.params);
+      if (!this._closed) this._ee.emit('ok', m.params);
       return;
     case MSG.REQUEST_ERROR:
       if (!this._isPublish) break;
       if (this._accepted) {
+        if (!this._ownUpdates.length) break;
+        var uerr = s._requestFailed(m, null, 'update');         // may throw (REDIRECT): before the callback is taken
         var pe = this._ownUpdates.shift();
-        if (!pe) break;
-        pe(s._requestFailed(m, null, 'update'));
+        pe(uerr);
+        // § Updating Subscriptions: "When a REQUEST_UPDATE is unsuccessful,
+        // the publisher MUST also terminate the subscription by sending a
+        // PUBLISH_DONE with error code UPDATE_FAILED."
+        this.close(PUBLISH_DONE.UPDATE_FAILED, 'REQUEST_UPDATE failed: ' + uerr.reason);
         return;
       }
-      this._abort(STREAM_RESET.CANCELLED);
-      this._ee.emit('error', s._requestFailed(m, this, 'track'));
+      var perr = s._requestFailed(m, this, 'track');
+      if (this._closed) return;
+      this._abort(STREAM_RESET.CANCELLED, ['error', perr]);
       return;
     case MSG.REQUEST_UPDATE:
       s._checkPeerRequestId(m.requestId);
@@ -5184,8 +5940,12 @@ TrackWriter.prototype._onMessage = function (m) {
       if (this._heldUpdates) { this._session._holdUpdate(this._heldUpdates, m); return; }
       this._onUpdate(m);
       return;
+    case MSG.PUBLISH_STATE_NOTIFY:
+      // § PUBLISH_STATE_NOTIFY: "A publisher that receives a
+      // PUBLISH_STATE_NOTIFY MUST close the session with ROLE_VIOLATION."
+      throw SessionError(SESSION_ERROR.ROLE_VIOLATION, 'PUBLISH_STATE_NOTIFY received by the publisher');
   }
-  throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' is not valid here');
+  throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' is not valid here');
 };
 
 // REQUEST_UPDATE from the subscriber (§ Updating Subscriptions), applied
@@ -5205,7 +5965,9 @@ TrackWriter.prototype._onUpdate = function (m) {
     groupOrder: this._subscriberGroupOrder, rangeFilters: filters,
   }) : null;
   var bad = checkRangeFilters(filters, s._maxFilterRanges, OBJECT_RANGE_FILTERS) ||
-            (fill ? checkRangeFilters(fill.rangeFilters, s._maxFilterRanges, OBJECT_RANGE_FILTERS) : null);
+            (fill ? checkRangeFilters(fill.rangeFilters, s._maxFilterRanges, OBJECT_RANGE_FILTERS) : null) ||
+            (fp !== undefined && countRanges(filters) + countRanges(rangeFiltersOf(fp)) > (s._maxFilterRanges || 0)
+              ? 'the subscription and its fill together exceed MAX_FILTER_RANGES ' + s._maxFilterRanges : null);
   if (bad || m.authError) {
     // § Updating Subscriptions: a failed update also ends the
     // subscription, with PUBLISH_DONE UPDATE_FAILED.
@@ -5224,7 +5986,7 @@ TrackWriter.prototype._onUpdate = function (m) {
     // objects of open subgroups out — reset those streams.
     var r = this._range;
     if (r) this._resetSubgroups(STREAM_RESET.CANCELLED, function (sg) {
-      var next = sg.prev === null ? 0 : Number(sg.prev) + 1;
+      var next = sg.prev === null ? 0 : addExact(normU64(sg.prev), 1);
       if (sg.group < r.start.group || (r.end && sg.group > r.end.group)) return true;
       return sg.group === r.start.group && r.start.object > next;
     });
@@ -5241,6 +6003,7 @@ TrackWriter.prototype._onUpdate = function (m) {
   };
   // The application hears it first, so it can grant an extension: it
   // sets u.expires, which goes into the REQUEST_OK (§ EXPIRES).
+  if (this._closed) return;
   this._ee.emit('update', info);
   var okParams = this._largest ? [{ type: PARAM.LARGEST_OBJECT, value: this._largest }] : [];
   if (info.expires !== undefined) okParams.push({ type: PARAM.EXPIRES, value: info.expires });
@@ -5266,11 +6029,11 @@ TrackWriter.prototype._peerFin = function () {};
 
 TrackWriter.prototype._peerCancelled = function (how, code) {
   if (this._closed) return;
-  this._abort(STREAM_RESET.CANCELLED);
-  this._ee.emit('cancel', knownCode('stream', code));
+  this._abort(STREAM_RESET.CANCELLED, ['cancel', knownCode('stream', code)]);
 };
 
-TrackWriter.prototype._abort = function (code) {
+// `before`: an event (name, argument) to emit just before 'close'.
+TrackWriter.prototype._abort = function (code, before) {
   var s = this._session;
   var self = this;
   this._closed = true;
@@ -5285,7 +6048,16 @@ TrackWriter.prototype._abort = function (code) {
   s._reset(this._stream, code);
   s._stopSending(this._stream, code);
   s._forget(this._stream);
+  this._failOwnUpdates();
+  if (before) this._ee.emit(before[0], before[1]);
   this._ee.emit('close');
+};
+
+// Our REQUEST_UPDATEs of a PUBLISH still unanswered when it ends.
+TrackWriter.prototype._failOwnUpdates = function () {
+  var u = this._ownUpdates;
+  this._ownUpdates = [];
+  for (var i = 0; i < u.length; i++) later(u[i], new Error('TrackWriter: the publication ended'));
 };
 
 TrackWriter.prototype._dataStreamStopped = function (st, code) {
@@ -5301,6 +6073,7 @@ TrackWriter.prototype._sessionClosed = function () {
   if (this._closed) return;
   this._closed = true;
   this._closing = null;
+  this._failOwnUpdates();
   this._ee.emit('close');
 };
 
@@ -5318,8 +6091,14 @@ TrackWriter.prototype._sessionClosed = function () {
 //                                null for an object sent as a datagram
 //   markRange(kind, g, o)      everything after the last entry up to
 //                                {g, o} inclusive: FETCH_RANGE.NONEXISTENT
-//                                / UNKNOWN / TIMED_OUT. An unmarked gap
-//                                already means non-existent.
+//                                / UNKNOWN / TIMED_OUT / GONE. An unmarked
+//                                gap already means non-existent (unknown,
+//                                with Range Filters). GONE only from the
+//                                original publisher (§ Object States).
+//   markEndOfGroup()           End of Group (0x80): the last entry's
+//                                object is the last of its group
+//   markEndOfTrack()           End of Track (0x81): ... of the track —
+//                                "MUST follow an Object known to end the Track"
 //   close()                    FIN, after whatever is queued
 //
 // Writing can be spread over time (a relay fetching upstream writes as
@@ -5336,6 +6115,7 @@ function FetchWriter(session, requestId, o) {
   this._datagram = !!o.datagram;
   this._defaultPriority = o.priority === undefined ? DEFAULT_PRIORITY : o.priority;
   this._onDone = o.onDone || null;
+  this._onStopped = o.onStopped || null;
   this._rangeFilters = o.rangeFilters || [];
   this._prior = null;
   this._buffered = 0;
@@ -5383,10 +6163,15 @@ FetchWriter.prototype._write = function (obj, partial) {
   };
   // The request's Range Filters: what does not match is left out (the
   // subscriber reads such gaps as unknown, § Gaps in a Fetch Stream).
-  if (this._rangeFilters.length && !rangeFiltersPass(this._rangeFilters, e, this._defaultPriority)) return partial ? null : true;
+  if (this._rangeFilters.length && !rangeFiltersPass(this._rangeFilters, e, this._defaultPriority)) {
+    this._endable = false;           // End of Group would name an earlier object
+    return partial ? null : true;
+  }
   if (partial) { e.payload = null; e.payloadLength = obj.length; }
   var h = buildFetchObjectHeader(this._prior, e, this._descending);
   this._prior = nextFetchPrior(this._prior, e);
+  this._ended = null;
+  this._endable = true;
   var s = this._session, st = this._st, self = this;
   if (partial) {
     s._dataWrite(st, [h], null);
@@ -5407,7 +6192,29 @@ FetchWriter.prototype.markRange = function (kind, groupId, objectId) {
   var e = { range: kind, groupId: groupId, objectId: objectId };
   var h = buildFetchObjectHeader(this._prior, e, this._descending);
   this._prior = nextFetchPrior(this._prior, e);
+  this._ended = null;
+  this._endable = false;
   this._session._dataWrite(this._st, [h], null);
+  return true;
+};
+
+/** § FETCH End of Group (0x80): the prior object ends its group. */
+FetchWriter.prototype.markEndOfGroup = function () { return this._markEnd(FETCH_END.GROUP, 'markEndOfGroup'); };
+/** § FETCH End of Track (0x81): the prior object ends the track. */
+FetchWriter.prototype.markEndOfTrack = function () { return this._markEnd(FETCH_END.TRACK, 'markEndOfTrack'); };
+FetchWriter.prototype._markEnd = function (code, what) {
+  if (this._partial) throw new Error('FetchWriter.' + what + '(): in the middle of an object sent in parts');
+  if (this._finished || this._session._closed) return false;
+  // § Fetch Object Fields: as the first entry it would refer to no prior object.
+  if (!this._prior) throw new Error('FetchWriter.' + what + '(): comes after an object');
+  if (this._ended === code || this._ended === FETCH_END.TRACK) return true;    // said already
+  // It names the prior object as the last: not after an End of Range, nor
+  // after an object the Range Filters left out (it was not sent).
+  if (!this._endable && this._ended === null) return false;
+  var e = { end: code };
+  this._session._dataWrite(this._st, [buildFetchObjectHeader(this._prior, e, this._descending)], null);
+  this._prior = nextFetchPrior(this._prior, e);
+  this._ended = code;
   return true;
 };
 
@@ -5459,6 +6266,7 @@ FetchWriter.prototype._dataStreamStopped = function (st, code) {
   if (this._done) return;
   this._session._reset(st, STREAM_RESET.CANCELLED, true);
   this._finished = true;
+  if (this._onStopped) this._onStopped(code);
   this._ee.emit('cancel', knownCode('stream', code));
   this._end();
 };
@@ -5471,15 +6279,23 @@ FetchWriter.prototype._dataStreamStopped = function (st, code) {
 // Handed to on('fetch'). The request's fields are on it (namespace, name,
 // filter, groupOrder, priority, rangeFilters, timeout, params). Answer:
 //
-//   accept({ end, endOfTrack, properties })   FETCH_OK + the data stream
-//   ok({ ... }) / write() … separately        objects may go out before the
-//                                             End Location is known
-//   reject(code, reason)                      default INVALID_RANGE
+//   accept({ largest, properties, expires })  FETCH_OK (REQUEST_OK) + the data stream
+//   ok({ ... }) / write() … separately        objects may go out before
+//                                             FETCH_OK
+//   reject(code, reason, o)                   default INVALID_RANGE
+//
+// § Fetch: "If Largest Object is within the requested range, the FETCH
+// response ends at Largest Object and the publisher MUST include the
+// LARGEST_OBJECT parameter in FETCH_OK"; otherwise the response ends at
+// the requested End Location. FETCH_OK carries no End Location and no
+// End of Track any more: End of Track goes on the data stream
+// (markEndOfTrack()).
 //
 // Data, as a FetchWriter (§ Fetch Streams): write(obj), markRange(kind,
-// g, o), close(), reset(code); `descending`, `bufferedAmount`. The stream
-// opens on the first of them. The request stream gets its FIN once
-// FETCH_OK is out and the data stream is done.
+// g, o), markEndOfGroup(), markEndOfTrack(), close(), reset(code);
+// `descending`, `bufferedAmount`. The stream opens on the first of them.
+// The request stream gets its FIN once FETCH_OK is out and the data
+// stream is done.
 //
 // Events: 'update' ({ priority }), 'cancel' (the subscriber gave up —
 // also before the answer), 'drain', 'close' (finished, either way).
@@ -5506,11 +6322,18 @@ FetchRequest.prototype._data = function () {
   if (this._fw) return this._fw;
   if (this._closed) return null;
   var self = this;
+  // Objects that give no priority of their own inherit the track's default
+  // (DEFAULT_PUBLISHER_PRIORITY in FETCH_OK's Track Properties, or ok({ priority })):
+  // the same as their copies sent live (§ Caching Relays: a cached copy
+  // with another priority would make the track malformed).
+  var pri = this._pubPriority !== undefined ? this._pubPriority : DEFAULT_PRIORITY;
   this._fw = new FetchWriter(this._session, this.requestId, {
     descending: this.descending,
-    sendOrder: dataSendOrder(this.priority, DEFAULT_PRIORITY, !this.descending, 0, 0),
+    sendOrder: dataSendOrder(this.priority, pri, !this.descending, 0, 0),
     rangeFilters: this.rangeFilters,
+    priority: pri,
     onDone: function () { self._maybeFinish(); },
+    onStopped: function (code) { self._dataStopped(code); },
   });
   this._fw.on('drain', function () { self._ee.emit('drain'); });
   return this._fw;
@@ -5529,6 +6352,8 @@ FetchRequest.prototype.markRange = function (kind, groupId, objectId) {
   var fw = this._data();
   return fw ? fw.markRange(kind, groupId, objectId) : false;
 };
+FetchRequest.prototype.markEndOfGroup = function () { var fw = this._data(); return fw ? fw.markEndOfGroup() : false; };
+FetchRequest.prototype.markEndOfTrack = function () { var fw = this._data(); return fw ? fw.markEndOfTrack() : false; };
 /** FIN the data stream (after what is queued). */
 FetchRequest.prototype.close = function () {
   var fw = this._data();
@@ -5540,18 +6365,43 @@ FetchRequest.prototype.reset = function (code) {
   if (fw) fw.reset(code);
 };
 
-/** FETCH_OK: { end: {group, object}, endOfTrack, properties } — once the End Location is known. */
+/**
+ * FETCH_OK (REQUEST_OK): { largest: {group, object}, properties, expires }.
+ * `largest` — LARGEST_OBJECT — is required when Largest Object is within
+ * the requested range (§ Fetch); leave it out when the response ends at
+ * the requested End Location. Track Properties are populated (§ REQUEST_OK).
+ */
 FetchRequest.prototype.ok = function (o) {
   this._checkAnswer('ok');
-  if (!o || !o.end) throw new TypeError('FetchRequest.ok(): needs end: { group, object }');
-  var notUnderstood = this._session._unknownMandatory(o.properties, false);
-  if (notUnderstood !== null) {
-    // § Mandatory to Understand Track Properties: refuse instead (SHOULD).
-    return this.reject(REQUEST_ERROR.UNSUPPORTED_EXTENSION, 'the peer does not support track property 0x' + notUnderstood.toString(16));
+  o = o || {};
+  if (o.end !== undefined || o.endOfTrack !== undefined) {
+    throw new TypeError('FetchRequest.ok(): draft-23 FETCH_OK has no End Location or End of Track: give largest, and markEndOfTrack() on the data');
   }
+  var badProps = propertyListProblem(o.properties || [], 'track');
+  if (badProps) throw new Error('FetchRequest.ok(): Track Properties: ' + badProps);
+  var notUnderstood = this._session._unknownMandatoryList(o.properties, false);
+  if (notUnderstood.length) {
+    // § Mandatory to Understand Track Properties: refuse instead (SHOULD).
+    return this.reject(REQUEST_ERROR.UNSUPPORTED_EXTENSION, 'the peer does not support track property 0x' + notUnderstood[0].toString(16),
+                       { unsupportedProperties: notUnderstood });
+  }
+  var params = [];
+  if (o.expires !== undefined) params.push({ type: PARAM.EXPIRES, value: o.expires });
+  if (o.largest) params.push({ type: PARAM.LARGEST_OBJECT, value: o.largest });
+  // o.priority: the track's default publisher priority, as accept({ priority })
+  // gives a subscription — DEFAULT_PUBLISHER_PRIORITY in the Track Properties.
+  var props = (o.properties || []).slice();
+  if (o.priority !== undefined) {
+    props = props.filter(function (x) { return Number(x.type) !== PROPERTY.DEFAULT_PUBLISHER_PRIORITY; });
+    if (o.priority !== DEFAULT_PRIORITY) props.push({ type: PROPERTY.DEFAULT_PUBLISHER_PRIORITY, value: o.priority });
+    this._pubPriority = o.priority;
+  } else if (getProperty(props, PROPERTY.DEFAULT_PUBLISHER_PRIORITY) !== undefined) {
+    this._pubPriority = Number(getProperty(props, PROPERTY.DEFAULT_PUBLISHER_PRIORITY));
+  }
+  if (this._fw && this._pubPriority !== undefined) this._fw._defaultPriority = this._pubPriority;
   this._answered = true;
-  this._session._send(this._st, buildMessage({ type: MSG.FETCH_OK, endOfTrack: !!o.endOfTrack, endLocation: o.end,
-    params: [], properties: this.includeProperties === 0 ? [] : (o.properties || []) }), false);
+  this._session._send(this._st, buildMessage({ type: MSG.REQUEST_OK,
+    params: params, properties: this.includeProperties === 0 ? [] : props }), false);
   this._okSent = true;
   var held = this._heldUpdates;
   this._heldUpdates = null;
@@ -5569,7 +6419,7 @@ FetchRequest.prototype.accept = function (o) {
 /** REQUEST_ERROR (default INVALID_RANGE); a data stream already open is reset. */
 FetchRequest.prototype.reject = function (code, reason, o) {
   this._checkAnswer('reject');
-  var m = this._session._errorMessage(code === undefined ? REQUEST_ERROR.INVALID_RANGE : code, reason, o, 'track', 'FetchRequest.reject()');
+  var m = this._session._errorMessage(code === undefined ? REQUEST_ERROR.INVALID_RANGE : code, reason, o, 'track', 'FetchRequest.reject()', this);
   this._answered = true;
   this._heldUpdates = null;
   if (this._fw) this._fw._abort(STREAM_RESET.INTERNAL_ERROR);
@@ -5598,7 +6448,7 @@ FetchRequest.prototype._end = function () {
 };
 
 FetchRequest.prototype._onMessage = function (m) {
-  if (m.type !== MSG.REQUEST_UPDATE) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' is not valid on a FETCH');
+  if (m.type !== MSG.REQUEST_UPDATE) throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' is not valid on a FETCH');
   this._session._checkPeerRequestId(m.requestId);
   // FETCH_OK must be the first message of the answer: updates wait for it.
   if (this._heldUpdates) { this._session._holdUpdate(this._heldUpdates, m); return; }
@@ -5633,11 +6483,26 @@ FetchRequest.prototype._peerFin = function () {};
 // data stream.
 FetchRequest.prototype._peerCancelled = function (how, code) {
   if (this._closed) return;
+  this._closed = true;                 // before the data stream ends: no FIN of the request stream
   this._heldUpdates = null;
   if (this._fw) this._fw._abort(STREAM_RESET.CANCELLED);
   this._session._reset(this._st, STREAM_RESET.CANCELLED);
   this._session._forget(this._st);
+  this._ee.emit('cancel', knownCode('stream', code));
+  this._ee.emit('close');
+};
+
+// § Fetch State Management: STOP_SENDING on the data stream — "It MUST
+// reset the bidi request stream and unidirectional data stream associated
+// with the FETCH" (the data stream is reset by its FetchWriter).
+FetchRequest.prototype._dataStopped = function (code) {
+  if (this._closed) return;
   this._closed = true;
+  this._heldUpdates = null;
+  var s = this._session;
+  s._reset(this._st, STREAM_RESET.CANCELLED);
+  s._stopSending(this._st, STREAM_RESET.CANCELLED);
+  s._forget(this._st);
   this._ee.emit('cancel', knownCode('stream', code));
   this._ee.emit('close');
 };
@@ -5655,16 +6520,21 @@ FetchRequest.prototype._sessionClosed = function () { this._end(); };
 //   'end'    ()      FETCH_OK received and the data stream finished
 //   'error'  (err)   failed after FETCH_OK
 //   'close'  ()      all state is gone
-// After FETCH_OK: fetch.end ({group, object}), fetch.endOfTrack,
-// fetch.properties.
+// After FETCH_OK: fetch.largest (LARGEST_OBJECT, when the range reaches
+// it), fetch.end ({group, object} — where the response ends: Largest
+// Object, else the requested End Location; object Infinity = to the end
+// of that group; null = not known), fetch.expires, fetch.properties.
+// fetch.endOfTrack / fetch.trackEnd: End of Track seen on the data stream.
 
 function Fetch(session, o) {
   this._ee = new EventEmitter();
   this._session = session;
   this.namespace = o.namespace;
   this.name = o.name;
-  this.end = null;
-  this.endOfTrack = false;
+  this.end = null;                // where the response ends (see _onMessage)
+  this.largest = null;            // LARGEST_OBJECT in FETCH_OK, if sent
+  this.endOfTrack = false;        // End of Track (0x81) seen on the data stream
+  this.trackEnd = null;           // ... after this Location
   this.properties = [];
   this._groupOrder = o.groupOrder;
   this._filter = o.filter || null;
@@ -5698,7 +6568,10 @@ Fetch.prototype.close = function () {
 /** REQUEST_UPDATE for a FETCH: { priority }. */
 Fetch.prototype.update = function (o, cb) {
   var s = this._session;
-  if (this._closed) { if (cb) later(cb, new Error('Fetch.update: closed')); return this; }
+  if (this._closed || !this._stream || this._requestDone) {
+    if (cb) later(cb, new Error('Fetch.update: ' + (this._closed ? 'closed' : this._stream ? 'the publisher closed the request stream' : 'the fetch was never sent')));
+    return this;
+  }
   var params = [];
   if (o && o.priority !== undefined) params.push({ type: PARAM.SUBSCRIBER_PRIORITY, value: o.priority });
   noteOptions(this, o || {});
@@ -5709,8 +6582,17 @@ Fetch.prototype.update = function (o, cb) {
 
 Fetch.prototype._onMessage = function (m) {
   switch (m.type) {
-    case MSG.FETCH_OK:
-      if (this._ok) throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'second FETCH_OK');
+    case MSG.REQUEST_OK:
+      if (this._ok) {
+        if (!this._updates.length) break;
+        checkParams(m.params, PARAMS_FOR.ok.update, 'REQUEST_UPDATE OK');
+        checkNoProperties(m, 'REQUEST_UPDATE OK');
+        var u2 = this._updates.shift(); if (u2 && !this._closed) u2(null); return;
+      }
+      // FETCH_OK: the first REQUEST_OK (updates are answered after it).
+      checkParams(m.params, PARAMS_FOR.ok.fetch, 'FETCH_OK');
+      var badProps = propertyListProblem(m.properties, 'track');
+      if (badProps) { this._malformed('Track Properties: ' + badProps); return; }
       var unknownProp = this._session._unknownMandatory(m.properties, true);
       if (unknownProp !== null) {
         // § Mandatory to Understand Track Properties: cancel the fetch.
@@ -5720,15 +6602,12 @@ Fetch.prototype._onMessage = function (m) {
         return;
       }
       this._ok = true;
-      this.end = m.endLocation;
-      this.endOfTrack = m.endOfTrack;
       this.properties = m.properties;
-      var start = this._filter && this._filter.startGroup !== undefined && this._filter.filterType !== LOCATION_FILTER.RELATIVE_START_GROUP
-        ? { group: this._filter.startGroup, object: this._filter.startObject || 0 } : null;
-      if (start && (Number(this.end.group) < Number(start.group) ||
-          (Number(this.end.group) === Number(start.group) && Number(this.end.object) < Number(start.object)))) {
-        throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'FETCH_OK End Location before the Start Location');
-      }
+      describeParams(m.params, this);       // largest, expires
+      // § Gaps in a Fetch Stream: "End Location refers to the
+      // LARGEST_OBJECT in FETCH_OK if present, and the requested End
+      // Location otherwise".
+      this.end = this.largest ? { group: normU64(this.largest.group), object: normU64(this.largest.object) } : requestedEnd(this._filter);
       var cb = this._cb; this._cb = null;
       if (cb) cb(null, this);
       if (this._data && !this._streamDone) this._session._pump(this._data);   // held for the group order
@@ -5736,27 +6615,41 @@ Fetch.prototype._onMessage = function (m) {
       return;
     case MSG.REQUEST_ERROR:
       if (!this._ok) {
+        var ferr = this._session._requestFailed(m, this, 'track');    // may throw: before the callback is taken
         var c = this._cb; this._cb = null;
-        if (c) c(this._session._requestFailed(m, this, 'track'), null);
+        if (c) c(ferr, null);
         this._finish();
         return;
       }
-      if (this._updates.length) { var u = this._updates.shift(); if (u) u(this._session._requestFailed(m, null, 'update')); return; }
-      break;
-    case MSG.REQUEST_OK:
       if (this._updates.length) {
-        checkParams(m.params, PARAMS_FOR.ok.update, 'REQUEST_UPDATE OK');
-        checkNoProperties(m, 'REQUEST_UPDATE OK');
-        var u2 = this._updates.shift(); if (u2) u2(null); return;
+        var fuerr = this._session._requestFailed(m, null, 'update');
+        var u = this._updates.shift(); if (u) u(fuerr); return;
       }
       break;
   }
-  throw SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, MSG_NAMES[m.type] + ' is not valid on a FETCH');
+  throw SessionError(SESSION_ERROR.UNEXPECTED_MESSAGE, MSG_NAMES[m.type] + ' is not valid on a FETCH');
 };
+
+// The End Location a FETCH's filter asked for (object Infinity = to the
+// end of the group), or null when it is open (Largest Object).
+function requestedEnd(f) {
+  if (!f) return null;
+  if (f.filterType === LOCATION_FILTER.START_END_GROUP) return { group: addExact(normU64(f.startGroup), normU64(f.endGroupDelta)), object: Infinity };
+  if (f.filterType === LOCATION_FILTER.START_END_OBJECT) return { group: addExact(normU64(f.startGroup), normU64(f.endGroupDelta)), object: normU64(f.endObject) };
+  return null;
+}
+
+// § FETCH End of Track on the data stream.
+Fetch.prototype._fetchEndOfTrack = function (loc) { this.endOfTrack = true; this.trackEnd = loc; };
 
 Fetch.prototype._peerFin = function () {
   var s = this._session;
   s._fin(this._stream);
+  // No answer to an update can come any more.
+  this._requestDone = true;
+  var u = this._updates;
+  this._updates = [];
+  for (var i = 0; i < u.length; i++) if (u[i]) later(u[i], new Error('Fetch.update: the publisher closed the request stream'));
   if (!this._ok && !this._closed) {
     var cb = this._cb; this._cb = null;
     if (cb) cb(SessionError(SESSION_ERROR.PROTOCOL_VIOLATION, 'FETCH stream closed without a response'), null);
@@ -5773,33 +6666,37 @@ Fetch.prototype._peerCancelled = function (how, code) {
 };
 
 Fetch.prototype._sessionClosed = function (info) {
-  if (this._closed) return;
   var cb = this._cb; this._cb = null;
   if (cb) cb(SessionError(info.code, 'session closed'), null);
   this._finish();
 };
 
 // ── The fetch-stream reader's interface (see Track) ──
-Fetch.prototype._fetchReady = function () { return this._groupOrder !== undefined || this._ok; };
-Fetch.prototype._fetchDescending = function () {
-  var order = this._groupOrder !== undefined ? this._groupOrder : defaultGroupOrder(this.properties);
-  return order === GROUP_ORDER.DESCENDING;
-};
+// § GROUP_ORDER: "If omitted from FETCH, the receiver uses Ascending" —
+// known from the request itself, so the stream is read at once.
+Fetch.prototype._fetchReady = function () { return true; };
+Fetch.prototype._fetchDescending = function () { return this._groupOrder === GROUP_ORDER.DESCENDING; };
 Fetch.prototype._fetchStart = function () {
   var f = this._filter;
   if (!f || f.filterType === LOCATION_FILTER.NONE) return { group: 0, object: 0 };
   if (f.filterType === LOCATION_FILTER.RELATIVE_START_GROUP || f.filterType === LOCATION_FILTER.NEXT_OBJECT) return null;
-  return { group: Number(f.startGroup), object: Number(f.startObject || 0) };
+  return { group: normU64(f.startGroup), object: normU64(f.startObject || 0) };
 };
 Fetch.prototype._dataStreamOpened = function (st) { this._data = st; };
+Fetch.prototype._propertiesKnown = function () {
+  var o = this._options || {};
+  return this._ok && o.includeProperties !== false && o.includeProperties !== 0;
+};
 Fetch.prototype._dataStreamEnded = function () {};
-// § Malformed Tracks: cancel the fetch, tell the application.
+// § Malformed Tracks: cancel the fetch, tell the application (and the
+// other requests for that Track, as for a subscription).
 Fetch.prototype._malformed = function (why) {
   if (this._closed) return;
   var err = requestError(PUBLISH_DONE.MALFORMED_TRACK, 'malformed track: ' + why, 'publishDone');
   var cb = this._cb; this._cb = null;
   if (cb) cb(err, null); else this._ee.emit('error', err);
   this.close();
+  this._session._malformedTrack(this, why);
 };
 Fetch.prototype._fetchEnd = function () { return this.end; };
 // The data stream was reset: the fetch is over (§ Fetch State Management).
@@ -5815,14 +6712,14 @@ Fetch.prototype._fetchStreamFailed = function (entry, code) {
 Fetch.prototype._fetchStreamDone = function (entry, d) { this._streamDone = d; this._maybeEnd(); };
 Fetch.prototype._receiveStart = function (po) {
   if (this._closed) return;
-  this._lastLoc = { group: Number(po.groupId), object: Number(po.objectId) };
+  this._lastLoc = { group: normU64(po.groupId), object: normU64(po.objectId) };
   this._ee.emit('objectStart', po);
 };
 Fetch.prototype._partialFor = function () { return !!this._partial && !this._closed; };
 
 Fetch.prototype._receive = function (obj) {
   if (this._closed) return;
-  this._lastLoc = { group: Number(obj.groupId), object: Number(obj.objectId) };   // in fetch order (Migration)
+  this._lastLoc = { group: normU64(obj.groupId), object: normU64(obj.objectId) };   // in fetch order (Migration)
   this._ee.emit('object', obj);
 };
 Fetch.prototype._range = function (kind, from, to) { if (!this._closed) this._ee.emit('range', { kind: kind, from: from, to: to }); };
@@ -5830,6 +6727,7 @@ Fetch.prototype._range = function (kind, from, to) { if (!this._closed) this._ee
 Fetch.prototype._maybeEnd = function () {
   if (!this._ok || !this._streamDone || this._closed) return;
   this._session._fetchTail(this, this._streamDone, this.end);
+  if (this._closed) return;                    // malformed (§ Malformed Tracks 10)
   this._ee.emit('end');
   this._finish();
 };
@@ -5838,17 +6736,32 @@ Fetch.prototype._finish = function () {
   if (this._closed) return;
   this._closed = true;
   this._session._fetchTargets.delete(this._requestId);
+  var u = this._updates;
+  this._updates = [];
+  for (var i = 0; i < u.length; i++) if (u[i]) later(u[i], new Error('Fetch.update: the fetch ended'));
   this._ee.emit('close');
 };
 
 
-// § GOAWAY on a request stream (see requestGoaway): every long-lived
-// request, on both sides. goaway(uri, timeoutMs) → true when sent.
-TrackWriter.prototype.goaway = function (uri, timeoutMs) { return requestGoaway(this, this._stream, uri, timeoutMs, 'TrackWriter.goaway()'); };
-Track.prototype.goaway = function (uri, timeoutMs) { return requestGoaway(this, this._stream, uri, timeoutMs, 'Track.goaway()'); };
+// § GOAWAY on a request stream (see requestGoaway): "Only the receiver of
+// a request can send GOAWAY on its request stream" — a TrackWriter
+// answering a SUBSCRIBE, a Track established by the peer's PUBLISH, a
+// FetchRequest, an IncomingRequest. goaway(uri, timeoutMs) → true when
+// sent. On the sender's side (our SUBSCRIBE, PUBLISH, FETCH, ...) it throws.
+function notReceiver(what) {
+  throw new Error(what + ': only the receiver of a request can send GOAWAY on its request stream');
+}
+TrackWriter.prototype.goaway = function (uri, timeoutMs) {
+  if (this._isPublish) notReceiver('TrackWriter.goaway() on our PUBLISH');
+  return requestGoaway(this, this._stream, uri, timeoutMs, 'TrackWriter.goaway()');
+};
+Track.prototype.goaway = function (uri, timeoutMs) {
+  if (!this._incoming) notReceiver('Track.goaway() on our SUBSCRIBE');
+  return requestGoaway(this, this._stream, uri, timeoutMs, 'Track.goaway()');
+};
 FetchRequest.prototype.goaway = function (uri, timeoutMs) { return requestGoaway(this, this._st, uri, timeoutMs, 'FetchRequest.goaway()'); };
-Fetch.prototype.goaway = function (uri, timeoutMs) { return requestGoaway(this, this._stream, uri, timeoutMs, 'Fetch.goaway()'); };
-OutgoingRequest.prototype.goaway = function (uri, timeoutMs) { return requestGoaway(this, this._stream, uri, timeoutMs, 'goaway()'); };
+Fetch.prototype.goaway = function () { notReceiver('Fetch.goaway()'); };
+OutgoingRequest.prototype.goaway = function () { notReceiver('goaway()'); };
 IncomingRequest.prototype.goaway = function (uri, timeoutMs) { return requestGoaway(this, this._st, uri, timeoutMs, 'goaway()'); };
 
 
@@ -5890,9 +6803,10 @@ var MOVE_END = { close: true, error: true, done: true, cancel: true, end: true }
 function isObjectEvent(ev) { return ev === 'object' || ev === 'objectStart'; }
 function locKey(o) { return o.groupId + ':' + o.objectId; }
 function cmpLoc(a, b) {
-  var ag = Number(a.group), bg = Number(b.group);
+  var ag = normU64(a.group), bg = normU64(b.group);
   if (ag !== bg) return ag < bg ? -1 : 1;
-  var ao = Number(a.object), bo = Number(b.object);
+  var ao = a.object === Infinity ? Infinity : normU64(a.object);
+  var bo = b.object === Infinity ? Infinity : normU64(b.object);
   return ao === bo ? 0 : (ao < bo ? -1 : 1);
 }
 
@@ -5900,9 +6814,12 @@ function cmpLoc(a, b) {
 function noteOptions(target, o) {
   var keep = target._options || {};
   var next = Object.assign({}, keep);
-  ['forward', 'priority', 'objectDeliveryTimeout', 'subgroupDeliveryTimeout'].forEach(function (k) {
+  ['forward', 'paused', 'priority', 'objectDeliveryTimeout', 'subgroupDeliveryTimeout'].forEach(function (k) {
     if (o[k] !== undefined) next[k] = o[k];
   });
+  // paused and forward say the same thing: keep the one given last.
+  if (o.paused !== undefined && o.forward === undefined) delete next.forward;
+  if (o.forward !== undefined && o.paused === undefined) delete next.paused;
   if (o.rangeFilters || o.removeFilters) next.rangeFilters = updateRangeFilters(keep.rangeFilters || [], filterParams(o.rangeFilters, o.removeFilters));
   target._options = next;
 }
@@ -5918,7 +6835,6 @@ function portableAuth(auth) {
 // request on the new session. kind: 'track' | 'fetch' | 'namespace' |
 // 'tracks' | 'writer'.
 function Move(holder, next, kind, cb) {
-  var self = this;
   this.holder = holder;
   this.next = next;
   this.kind = kind;
@@ -5951,14 +6867,29 @@ function Move(holder, next, kind, cb) {
     });
   }
 
-  var hee = holder._ee, nee = next._ee;
-  this.appEmit = function () { return EventEmitter.prototype.emit.apply(hee, arguments); };
-  hee.emit = function (ev) { return self._fromHolder(ev, arguments); };
-  nee.emit = function (ev) { return self._fromNext(ev, arguments); };
-  // Whoever asks whether anyone listens to the new request asks the holder.
-  nee.listenerCount = function (ev) { return hee.listenerCount(ev); };
+  // After a move the application's object is a view of the request that
+  // took over (delegateTo), and that request moves next: its events still
+  // go to the listeners the application put on its own object.
+  var app = this.app = holder._app || holder;
+  this.prevEmit = Object.prototype.hasOwnProperty.call(holder._ee, 'emit') ? holder._ee.emit : null;
+  routeMove(this, holder._ee, next._ee, app._ee);
   holder._move = this;
+  app._move = this;
 }
+
+// Apart from the constructor: closures there would share its scope, and
+// so keep the old request (and its session) alive after the switch.
+function routeMove(move, hee, nee, aee) {
+  move.appEmit = function () { return EventEmitter.prototype.emit.apply(aee, arguments); };
+  hee.emit = function (ev) { return move._fromHolder(ev, arguments); };
+  nee.emit = function (ev) { return move._fromNext(ev, arguments); };
+  // Whoever asks whether anyone listens to the new request asks the application's object.
+  nee.listenerCount = function (ev) { return EventEmitter.prototype.listenerCount.call(aee, ev); };
+}
+
+// What the old request emits once it is over goes nowhere (and keeps
+// nothing alive).
+function dropEmit() { return false; }
 
 Move.prototype._key = function (ev, a) {
   if (isObjectEvent(ev)) return a && a.groupId !== undefined ? locKey(a) : null;
@@ -5969,6 +6900,14 @@ Move.prototype._key = function (ev, a) {
 Move.prototype._fromHolder = function (ev, args) {
   if (this.switched) return false;                      // the old request is over
   if (this.failed) return this.appEmit.apply(null, args);
+  // A NamespaceWatch's 'done' while it lives is one namespace's end
+  // (NAMESPACE_DONE), not the request's: the application hears it now, and
+  // the new one's NAMESPACE for it is news again. (Its end — _closed is set
+  // first — gives 'done' for every namespace: held, as the request's end.)
+  if (ev === 'done' && this.kind === 'namespace' && !this.holder._closed) {
+    this.seen.delete('ns:' + namespaceKey(args[1], ''));
+    return this.appEmit.apply(null, args);
+  }
   if (MOVE_END[ev]) {                                   // held: the new one may take over
     this.holderEnded = true;
     if (!this.held) this.held = [];
@@ -5977,7 +6916,7 @@ Move.prototype._fromHolder = function (ev, args) {
     return true;
   }
   if (isObjectEvent(ev) && this.kind === 'track' && args[1] && args[1].groupId !== undefined) {
-    var loc = { group: Number(args[1].groupId), object: Number(args[1].objectId) };
+    var loc = { group: normU64(args[1].groupId), object: normU64(args[1].objectId) };
     if (!this.covered || cmpLoc(loc, this.covered) > 0) this.covered = loc;
     var fresh = !this.seen.has(locKey(args[1]));
     if (fresh) { this.seen.add(locKey(args[1])); this.appEmit.apply(null, args); }
@@ -6005,7 +6944,7 @@ Move.prototype._fromNext = function (ev, args) {
   }
   if (isObjectEvent(ev) && this.kind === 'fetch' && !this._fetchNew(args[1])) return false;
   var trackObj = isObjectEvent(ev) && this.kind === 'track' && args[1] && args[1].groupId !== undefined;
-  var loc = trackObj ? { group: Number(args[1].groupId), object: Number(args[1].objectId) } : null;
+  var loc = trackObj ? { group: normU64(args[1].groupId), object: normU64(args[1].objectId) } : null;
   if (trackObj && !this.switched) {
     // Where the new one delivers from — copies of what came already count.
     if (!this.nextFirst || cmpLoc(loc, this.nextFirst) < 0) this.nextFirst = loc;
@@ -6061,7 +7000,7 @@ Move.prototype._maybeSwitch = function () {
 // delivered, by either request, is new.
 Move.prototype._fetchNew = function (o) {
   if (!o || o.groupId === undefined) return true;
-  var loc = { group: Number(o.groupId), object: Number(o.objectId) }, f = this.frontier;
+  var loc = { group: normU64(o.groupId), object: normU64(o.objectId) }, f = this.frontier;
   if (f) {
     var ahead = loc.group === f.group ? loc.object > f.object : (this.descending ? loc.group < f.group : loc.group > f.group);
     if (!ahead) return false;
@@ -6074,16 +7013,18 @@ Move.prototype._fail = function (err, quiet) {
   if (this.failed || this.switched) return false;
   this.failed = true;
   var holder = this.holder, next = this.next;
-  delete holder._ee.emit;
+  if (this.prevEmit) holder._ee.emit = this.prevEmit;    // an earlier move's forwarding
+  else delete holder._ee.emit;
   delete next._ee.listenerCount;
   if (Object.prototype.hasOwnProperty.call(holder, 'write')) delete holder.write;
   holder._move = null;
+  this.app._move = null;
   if (!next._closed && next.close) { this.nextReady = 'closing'; try { next.close(); } catch (e) { /* already gone */ } }
   var cb = this.cb; this.cb = null;
   if (cb && !quiet) cb(err);
   var held = this.held || [];
   this.held = null;
-  for (var i = 0; i < held.length; i++) EventEmitter.prototype.emit.apply(holder._ee, held[i]);
+  for (var i = 0; i < held.length; i++) holder._ee.emit.apply(holder._ee, held[i]);
   return false;
 };
 
@@ -6098,8 +7039,15 @@ Move.prototype._switch = function () {
     if (this.kind === 'writer') holder.close(PUBLISH_DONE.GOING_AWAY, 'moved to another session');
     else holder.close();
   }
-  delegateTo(holder, next);
+  var app = this.app;
+  holder._ee.emit = dropEmit;
+  if (holder !== app) holder._app = null;
+  delegateTo(app, next);
+  next._app = app;
   holder._move = null;
+  app._move = null;
+  this.holder = null;              // the old request and its session can go
+  this.prevEmit = null;
 };
 
 // Every public method, accessor and field of the holder now reads the

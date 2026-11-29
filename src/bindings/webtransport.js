@@ -18,7 +18,7 @@
  *
  * Usage:
  *
- *   var wt = new WebTransport(url, { protocols: [ALPN] });   // 'moqt-22'
+ *   var wt = new WebTransport(url, { protocols: [ALPN] });   // 'moqt-23'
  *   var session = new MoqtSession({ role: 'client' });
  *   var binding = new WebTransportBinding({ session: session, transport: wt });
  *   binding.on('error', function (err) { ... });   // transport-level problems

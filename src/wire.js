@@ -1,5 +1,5 @@
 /**
- * moqt/src/wire.js — MOQT wire format (draft-ietf-moq-transport-22).
+ * moqt/src/wire.js — MOQT wire format (draft-ietf-moq-transport-23).
  *
  * Pure functions only: bytes in, plain objects out, and back. No state,
  * no I/O, no timers. Everything above this layer (session, LOC, MSF)
@@ -14,14 +14,15 @@
  * (stream data arrives in pieces, so "need more bytes" is normal, not an
  * error). A structure that is complete but wrong throws a MoqtWireError
  * whose .code is the session-termination code the draft asks for
- * (usually PROTOCOL_VIOLATION). The session decides what to do with it.
+ * (§ Session Termination Error Codes: MALFORMED_MESSAGE, INVALID_PARAMETER,
+ * INVALID_STREAM_HEADER, …). The session decides what to do with it.
  *
  * Integers: every vi64 field decodes to a Number when it fits in 2^53-1
  * and to a BigInt above that. Builders accept either. In practice IDs,
  * aliases and timestamps stay Numbers; the BigInt path exists because
  * the draft allows the full 64-bit range and a peer may use it.
  *
- * Section references (§) point at draft-ietf-moq-transport-22.
+ * Section references (§) point at draft-ietf-moq-transport-23.
  */
 
 
@@ -33,15 +34,17 @@
 // WT-Available-Protocols for WebTransport (§ "Version and Extension
 // Negotiation"). There is no version field in SETUP any more.
 
-export var VERSION = 22;
-export var ALPN = 'moqt-22';
+export var VERSION = 23;
+export var ALPN = 'moqt-23';
 
 
 // ═══════════════════════════════════════════════════════════════════
 //  Code points
 // ═══════════════════════════════════════════════════════════════════
 
-// § Control Messages — message types.
+// § Control Messages — message types. 0x18 was FETCH_OK up to draft-22;
+// it is RESERVED now (a FETCH is answered with REQUEST_OK), so receiving it
+// is an unknown message type.
 export var MSG = {
   SETUP:                0x2F00,
   GOAWAY:               0x10,
@@ -51,7 +54,6 @@ export var MSG = {
   PUBLISH:              0x1D,
   PUBLISH_DONE:         0xB,
   FETCH:                0x16,
-  FETCH_OK:             0x18,
   TRACK_STATUS:         0xD,
   PUBLISH_NAMESPACE:    0x6,
   SUBSCRIBE_NAMESPACE:  0x50,
@@ -68,7 +70,7 @@ export var MSG_NAMES = {};
 Object.keys(MSG).forEach(function (k) { MSG_NAMES[MSG[k]] = k; });
 
 // Messages allowed to open a bidirectional request stream (§ Session
-// initialization). Anything else first on a bidi stream is a violation.
+// initialization). Anything else first on a bidi stream is UNEXPECTED_MESSAGE.
 export var REQUEST_FIRST = {};
 [MSG.SUBSCRIBE, MSG.PUBLISH, MSG.FETCH, MSG.TRACK_STATUS,
  MSG.PUBLISH_NAMESPACE, MSG.SUBSCRIBE_NAMESPACE, MSG.SUBSCRIBE_TRACKS]
@@ -95,9 +97,11 @@ export var SETUP_OPTION = {
   MAX_FILTER_RANGES:         0x06,
   MOQT_IMPLEMENTATION:       0x07,
   MAX_REQUEST_UPDATES:       0x08,
+  MAX_CONTROL_MESSAGE_SIZE:  0x09,
 };
 
-// § Control Message Parameters.
+// § Control Message Parameters. PAUSED (0x11) replaced draft-22's FORWARD
+// (0x10), with the meaning inverted: 1 = paused, and 0 the default.
 export var PARAM = {
   OBJECT_DELIVERY_TIMEOUT:   0x02,
   AUTHORIZATION_TOKEN:       0x03,
@@ -106,7 +110,7 @@ export var PARAM = {
   EXPIRES:                   0x08,
   LARGEST_OBJECT:            0x09,
   FILL_TIMEOUT:              0x0A,
-  FORWARD:                   0x10,
+  PAUSED:                    0x11,
   SUBSCRIBER_PRIORITY:       0x20,
   LOCATION_FILTER:           0x21,
   GROUP_ORDER:               0x22,
@@ -119,11 +123,12 @@ export var PARAM = {
   NEW_GROUP_REQUEST:         0x32,
   TRACK_NAMESPACE_PREFIX:    0x34,
   INCLUDE_PROPERTIES:        0x35,
+  SUBSCRIBE_TRACKS_ID:       0x36,
 };
 
 // How each parameter's value is laid out (§ Control Message Parameters).
 // Unknown parameters cannot be skipped — there is no length — which is
-// exactly why the draft makes them a PROTOCOL_VIOLATION.
+// exactly why the draft makes them an INVALID_PARAMETER.
 var PARAM_CODEC = {};
 PARAM_CODEC[PARAM.OBJECT_DELIVERY_TIMEOUT]   = 'varint';
 PARAM_CODEC[PARAM.AUTHORIZATION_TOKEN]       = 'token';
@@ -132,7 +137,7 @@ PARAM_CODEC[PARAM.SUBGROUP_DELIVERY_TIMEOUT] = 'varint';
 PARAM_CODEC[PARAM.EXPIRES]                   = 'varint';
 PARAM_CODEC[PARAM.LARGEST_OBJECT]            = 'location';
 PARAM_CODEC[PARAM.FILL_TIMEOUT]              = 'varint';
-PARAM_CODEC[PARAM.FORWARD]                   = 'uint8';
+PARAM_CODEC[PARAM.PAUSED]                    = 'uint8';
 PARAM_CODEC[PARAM.SUBSCRIBER_PRIORITY]       = 'uint8';
 PARAM_CODEC[PARAM.LOCATION_FILTER]           = 'locationFilter';
 PARAM_CODEC[PARAM.GROUP_ORDER]               = 'uint8';
@@ -145,6 +150,7 @@ PARAM_CODEC[PARAM.TRACK_PROPERTY_FILTER]     = 'propertyFilter';
 PARAM_CODEC[PARAM.NEW_GROUP_REQUEST]         = 'varint';
 PARAM_CODEC[PARAM.TRACK_NAMESPACE_PREFIX]    = 'namespace';
 PARAM_CODEC[PARAM.INCLUDE_PROPERTIES]        = 'uint8';
+PARAM_CODEC[PARAM.SUBSCRIBE_TRACKS_ID]       = 'varint';
 
 // § Control Message Parameters: a type may appear once per message,
 // unless its definition allows more — AUTHORIZATION_TOKEN (several
@@ -156,33 +162,28 @@ var PARAM_REPEATABLE = {};
 // Which parameters each message may carry ("The parameters that can
 // appear in X are …"). REQUEST_UPDATE and REQUEST_OK depend on the
 // request; here they get the union, and the session checks the request's
-// own list (PARAMS_FOR). One deliberate widening: SUBSCRIBE_TRACKS also
-// takes the subscription parameters its text allows ("Any Parameter that
-// can be specified on a Subscription … is valid in SUBSCRIBE_TRACKS") and
-// that joining needs (LOCATION_FILTER, FILL_PARAMETERS), which its list
-// leaves out.
+// own list (PARAMS_FOR).
 var P = PARAM;
 var OBJECT_FILTERS_LIST = [P.SUBGROUP_FILTER, P.OBJECTID_FILTER, P.PRIORITY_FILTER, P.OBJECT_PROPERTY_FILTER];
 var SUBSCRIBE_PARAMS = [P.OBJECT_DELIVERY_TIMEOUT, P.AUTHORIZATION_TOKEN, P.RENDEZVOUS_TIMEOUT,
-  P.SUBGROUP_DELIVERY_TIMEOUT, P.FORWARD, P.SUBSCRIBER_PRIORITY, P.LOCATION_FILTER, P.GROUP_ORDER,
+  P.SUBGROUP_DELIVERY_TIMEOUT, P.PAUSED, P.SUBSCRIBER_PRIORITY, P.LOCATION_FILTER, P.GROUP_ORDER,
   P.FILL_PARAMETERS, P.NEW_GROUP_REQUEST, P.INCLUDE_PROPERTIES].concat(OBJECT_FILTERS_LIST);
 
 /** The parameters a request's REQUEST_UPDATE / REQUEST_OK may carry (§ REQUEST_UPDATE, § REQUEST_OK). */
 export var PARAMS_FOR = {
   update: {
-    subscription: [P.OBJECT_DELIVERY_TIMEOUT, P.AUTHORIZATION_TOKEN, P.SUBGROUP_DELIVERY_TIMEOUT, P.FORWARD,
+    subscription: [P.OBJECT_DELIVERY_TIMEOUT, P.AUTHORIZATION_TOKEN, P.SUBGROUP_DELIVERY_TIMEOUT, P.PAUSED,
       P.SUBSCRIBER_PRIORITY, P.LOCATION_FILTER, P.FILL_PARAMETERS, P.NEW_GROUP_REQUEST].concat(OBJECT_FILTERS_LIST),
     fetch: [P.AUTHORIZATION_TOKEN, P.SUBSCRIBER_PRIORITY],
     publishNamespace: [P.AUTHORIZATION_TOKEN],
     subscribeNamespace: [P.AUTHORIZATION_TOKEN, P.TRACK_NAMESPACE_PREFIX],
-    subscribeTracks: [P.AUTHORIZATION_TOKEN, P.FORWARD, P.TRACK_PROPERTY_FILTER, P.TRACK_NAMESPACE_PREFIX],
+    subscribeTracks: [P.AUTHORIZATION_TOKEN, P.PAUSED, P.TRACK_PROPERTY_FILTER, P.TRACK_NAMESPACE_PREFIX],
   },
   ok: {
     publish: [P.EXPIRES],
+    fetch: [P.EXPIRES, P.LARGEST_OBJECT],
     update: [P.EXPIRES, P.LARGEST_OBJECT],
-    // The text says TRACK_STATUS_OK carries what SUBSCRIBE_OK would; the
-    // list says LARGEST_OBJECT only. We send that; we accept EXPIRES too.
-    trackStatus: [P.LARGEST_OBJECT, P.EXPIRES],
+    trackStatus: [P.EXPIRES, P.LARGEST_OBJECT],
     subscribeNamespace: [P.EXPIRES],
     subscribeTracks: [P.EXPIRES],
     publishNamespace: [P.EXPIRES],
@@ -194,16 +195,21 @@ var PARAMS_ALLOWED = {};
 PARAMS_ALLOWED[MSG.SUBSCRIBE] = SUBSCRIBE_PARAMS;
 PARAMS_ALLOWED[MSG.SUBSCRIBE_OK] = [P.EXPIRES, P.LARGEST_OBJECT];
 PARAMS_ALLOWED[MSG.PUBLISH] = [P.OBJECT_DELIVERY_TIMEOUT, P.AUTHORIZATION_TOKEN, P.SUBGROUP_DELIVERY_TIMEOUT,
-  P.EXPIRES, P.LARGEST_OBJECT, P.FORWARD, P.SUBSCRIBER_PRIORITY, P.LOCATION_FILTER, P.GROUP_ORDER];
-PARAMS_ALLOWED[MSG.PUBLISH_STATE_NOTIFY] = [P.LARGEST_OBJECT, P.FORWARD, P.LOCATION_FILTER];
+  P.EXPIRES, P.LARGEST_OBJECT, P.PAUSED, P.SUBSCRIBER_PRIORITY, P.LOCATION_FILTER, P.GROUP_ORDER,
+  P.FILL_PARAMETERS, P.SUBSCRIBE_TRACKS_ID];
+PARAMS_ALLOWED[MSG.PUBLISH_STATE_NOTIFY] = [P.LARGEST_OBJECT, P.PAUSED, P.LOCATION_FILTER];
 PARAMS_ALLOWED[MSG.FETCH] = [P.AUTHORIZATION_TOKEN, P.FILL_TIMEOUT, P.SUBSCRIBER_PRIORITY, P.LOCATION_FILTER,
   P.GROUP_ORDER, P.INCLUDE_PROPERTIES].concat(OBJECT_FILTERS_LIST);
-PARAMS_ALLOWED[MSG.FETCH_OK] = [];
 PARAMS_ALLOWED[MSG.TRACK_STATUS] = [P.AUTHORIZATION_TOKEN, P.INCLUDE_PROPERTIES];
 PARAMS_ALLOWED[MSG.PUBLISH_NAMESPACE] = [P.AUTHORIZATION_TOKEN];
 PARAMS_ALLOWED[MSG.SUBSCRIBE_NAMESPACE] = [P.AUTHORIZATION_TOKEN];
-PARAMS_ALLOWED[MSG.SUBSCRIBE_TRACKS] = SUBSCRIBE_PARAMS.filter(function (t) { return t !== P.RENDEZVOUS_TIMEOUT; })
-  .concat([P.TRACK_PROPERTY_FILTER]);
+// § SUBSCRIBE_TRACKS: an explicit list now — no RENDEZVOUS_TIMEOUT or
+// NEW_GROUP_REQUEST ("only apply to a SUBSCRIBE for a single Track").
+PARAMS_ALLOWED[MSG.SUBSCRIBE_TRACKS] = [P.OBJECT_DELIVERY_TIMEOUT, P.AUTHORIZATION_TOKEN, P.SUBGROUP_DELIVERY_TIMEOUT,
+  P.PAUSED, P.SUBSCRIBER_PRIORITY, P.LOCATION_FILTER, P.GROUP_ORDER, P.FILL_PARAMETERS]
+  .concat(OBJECT_FILTERS_LIST).concat([P.TRACK_PROPERTY_FILTER, P.INCLUDE_PROPERTIES]);
+// § NAMESPACE carries Parameters, but no parameter is defined for it.
+PARAMS_ALLOWED[MSG.NAMESPACE] = [];
 PARAMS_ALLOWED[MSG.REQUEST_UPDATE] = [];
 PARAMS_ALLOWED[MSG.REQUEST_OK] = [];
 Object.keys(PARAMS_FOR.update).forEach(function (k) { PARAMS_ALLOWED[MSG.REQUEST_UPDATE] = PARAMS_ALLOWED[MSG.REQUEST_UPDATE].concat(PARAMS_FOR.update[k]); });
@@ -216,7 +222,7 @@ export function disallowedParam(params, allowed) {
 }
 
 // Repeats, and parameters a message may not carry. `fail` makes the error
-// (a PROTOCOL_VIOLATION when parsing, an input error when building).
+// (an INVALID_PARAMETER when parsing, an input error when building).
 function checkParamList(params, allowed, where, fail) {
   var seen = {};
   for (var i = 0; i < params.length; i++) {
@@ -228,28 +234,28 @@ function checkParamList(params, allowed, where, fail) {
 }
 
 // § each parameter's definition: values outside the allowed range close
-// the session with PROTOCOL_VIOLATION.
+// the session with INVALID_PARAMETER.
 function checkParamValue(type, v, fail) {
-  if ((type === PARAM.FORWARD || type === PARAM.INCLUDE_PROPERTIES) && v !== 0 && v !== 1) {
-    throw fail((type === PARAM.FORWARD ? 'FORWARD' : 'INCLUDE_PROPERTIES') + ' must be 0 or 1');
+  if ((type === PARAM.PAUSED || type === PARAM.INCLUDE_PROPERTIES) && v !== 0 && v !== 1) {
+    throw fail((type === PARAM.PAUSED ? 'PAUSED' : 'INCLUDE_PROPERTIES') + ' must be 0 or 1');
   }
   if (type === PARAM.GROUP_ORDER && v !== GROUP_ORDER.ASCENDING && v !== GROUP_ORDER.DESCENDING) {
     throw fail('GROUP_ORDER must be 1 or 2');
   }
 }
 
-// § Track Properties whose values are bounded.
+// § Track Properties whose values are bounded: MALFORMED_KEY_VALUE.
 export function checkTrackProperties(props) {
   var all = allProperties(props);
   for (var i = 0; i < all.length; i++) {
     var p = all[i], v = p.value;
-    if (p.type === PROPERTY.DEFAULT_PUBLISHER_PRIORITY && v > 255) throw violation('DEFAULT_PUBLISHER_PRIORITY above 255');
-    if (p.type === PROPERTY.DEFAULT_PUBLISHER_GROUP_ORDER && v !== 1 && v !== 2) throw violation('DEFAULT_PUBLISHER_GROUP_ORDER must be 1 or 2');
-    if (p.type === PROPERTY.DYNAMIC_GROUPS && v !== 0 && v !== 1) throw violation('DYNAMIC_GROUPS must be 0 or 1');
+    if (p.type === PROPERTY.DEFAULT_PUBLISHER_PRIORITY && v > 255) throw kvError('DEFAULT_PUBLISHER_PRIORITY above 255');
+    if (p.type === PROPERTY.DEFAULT_PUBLISHER_GROUP_ORDER && v !== 1 && v !== 2) throw kvError('DEFAULT_PUBLISHER_GROUP_ORDER must be 1 or 2');
+    if (p.type === PROPERTY.DYNAMIC_GROUPS && v !== 0 && v !== 1) throw kvError('DYNAMIC_GROUPS must be 0 or 1');
   }
 }
 var TRACK_PROPERTY_MESSAGES = {};
-[MSG.SUBSCRIBE_OK, MSG.PUBLISH, MSG.FETCH_OK, MSG.REQUEST_OK].forEach(function (t) { TRACK_PROPERTY_MESSAGES[t] = true; });
+[MSG.SUBSCRIBE_OK, MSG.PUBLISH, MSG.REQUEST_OK].forEach(function (t) { TRACK_PROPERTY_MESSAGES[t] = true; });
 
 // § LOCATION_FILTER Parameter — filter types.
 export var LOCATION_FILTER = {
@@ -283,6 +289,7 @@ export var PROPERTY = {
   DEFAULT_PUBLISHER_PRIORITY:    0x0E,
   AUDIO_CONFIG:                  0x0F,  // LOC
   TIMESTAMP:                     0x10,  // LOC
+  CODEC_STRING:                  0x11,  // LOC
   DEFAULT_PUBLISHER_GROUP_ORDER: 0x22,
   DYNAMIC_GROUPS:                0x30,
   PADDING:                       0x32,  // secure-objects
@@ -293,7 +300,9 @@ export var PROPERTY = {
 // § Object Status. Only NORMAL may carry a payload or properties.
 export var OBJECT_STATUS = { NORMAL: 0x0, END_OF_GROUP: 0x3, END_OF_TRACK: 0x4 };
 
-// § Session Termination Error Codes.
+// § Session Termination Error Codes. 0x200–0x2FF are data stream and
+// datagram errors, 0x300–0x3FF control stream and message errors,
+// 0x400–0x4FF either (§ Session Termination Error Codes).
 export var SESSION_ERROR = {
   NO_ERROR:                   0x0,
   INTERNAL_ERROR:             0x1,
@@ -301,7 +310,7 @@ export var SESSION_ERROR = {
   PROTOCOL_VIOLATION:         0x3,
   INVALID_REQUEST_ID:         0x4,
   DUPLICATE_TRACK_ALIAS:      0x5,
-  KEY_VALUE_FORMATTING_ERROR: 0x6,
+  MALFORMED_KEY_VALUE:        0x6,
   INVALID_PATH:               0x8,
   MALFORMED_PATH:             0x9,
   GOAWAY_TIMEOUT:             0x10,
@@ -315,6 +324,19 @@ export var SESSION_ERROR = {
   INVALID_AUTHORITY:          0x19,
   MALFORMED_AUTHORITY:        0x1A,
   TOO_MANY_REQUEST_UPDATES:   0x1B,
+  INVALID_STREAM_HEADER:      0x200,
+  MALFORMED_OBJECT:           0x201,
+  INVALID_OBJECT_STATUS:      0x202,
+  TRUNCATED_OBJECT:           0x203,
+  MALFORMED_MESSAGE:          0x300,
+  INVALID_FIELD:              0x301,
+  INVALID_TRACK_NAMESPACE:    0x302,
+  UNEXPECTED_MESSAGE:         0x303,
+  ROLE_VIOLATION:             0x304,
+  INVALID_PARAMETER:          0x305,
+  CLOSED_CONTROL_STREAM:      0x306,
+  DELTA_ENCODING_OVERFLOW:    0x400,
+  FIELD_LENGTH_EXCEEDED:      0x401,
 };
 
 // § Request Error Codes (REQUEST_ERROR).
@@ -327,11 +349,11 @@ export var REQUEST_ERROR = {
   EXPIRED_AUTH_TOKEN:    0x5,
   GOING_AWAY:            0x6,
   EXCESSIVE_LOAD:        0x9,
+  UNAVAILABLE:           0xA,
   DOES_NOT_EXIST:        0x10,
   INVALID_RANGE:         0x11,
   MALFORMED_TRACK:       0x12,
   UNINTERESTED:          0x20,
-  PREFIX_OVERLAP:        0x30,
   NAMESPACE_TOO_LARGE:   0x31,
   UNSUPPORTED_EXTENSION: 0x33,
   REDIRECT:              0x34,
@@ -339,20 +361,29 @@ export var REQUEST_ERROR = {
   INVALID_FILTER:        0x36,
 };
 
+// § Error Details (IANA "MOQT Error Detail Types"): structured information
+// at the end of a REQUEST_ERROR, as Key-Value-Pairs.
+export var ERROR_DETAIL = {
+  REDIRECT:             0x01,   // bytes: Connect URI, Track Namespace, Track Name
+  UNSUPPORTED_PROPERTY: 0x02,   // varint: a Mandatory Track Property type
+};
+
 // § PUBLISH_DONE Codes.
 export var PUBLISH_DONE = {
-  INTERNAL_ERROR:  0x0,
-  UNAUTHORIZED:    0x1,
-  TRACK_ENDED:     0x2,
-  GOING_AWAY:      0x4,
-  TOO_FAR_BEHIND:  0x5,
-  EXPIRED:         0x6,
-  UPDATE_FAILED:   0x8,
-  EXCESSIVE_LOAD:  0x9,
-  MALFORMED_TRACK: 0x12,
+  INTERNAL_ERROR:     0x0,
+  UNAUTHORIZED:       0x1,
+  TRACK_ENDED:        0x2,
+  GOING_AWAY:         0x4,
+  TOO_FAR_BEHIND:     0x5,
+  EXPIRED:            0x6,
+  EXPIRED_AUTH_TOKEN: 0x7,
+  UPDATE_FAILED:      0x8,
+  EXCESSIVE_LOAD:     0x9,
+  MALFORMED_TRACK:    0x12,
 };
 
 // § Stream Reset Error Codes (RESET_STREAM / STOP_SENDING on data streams).
+// draft-23 removed UNKNOWN_OBJECT_STATUS (0x6): a fetch marks such Objects.
 export var STREAM_RESET = {
   INTERNAL_ERROR:        0x0,
   CANCELLED:             0x1,
@@ -360,7 +391,6 @@ export var STREAM_RESET = {
   SESSION_CLOSED:        0x3,
   GOING_AWAY:            0x4,
   TOO_FAR_BEHIND:        0x5,
-  UNKNOWN_OBJECT_STATUS: 0x6,
   EXPIRED_AUTH_TOKEN:    0x7,
   EXCESSIVE_LOAD:        0x9,
   MALFORMED_TRACK:       0x12,
@@ -394,9 +424,11 @@ export var SUBGROUP_ID_MODE = {
   PRESENT:      2,  // carried in the header
 };
 
-// § Limits.
+// § Limits. A control message's Length is a varint since draft-23; how
+// long it may be is the receiver's MAX_CONTROL_MESSAGE_SIZE (§ MAX_CONTROL_
+// MESSAGE_SIZE: at least 65535, and 65535 until the peer's SETUP says more).
 export var LIMITS = {
-  MAX_CONTROL_MESSAGE:  0xFFFF,  // Length is 16 bits
+  MAX_CONTROL_MESSAGE:  0xFFFF,  // the default MAX_CONTROL_MESSAGE_SIZE, and its minimum
   MAX_KVP_VALUE:        0xFFFF,  // odd-type value length
   MAX_NAMESPACE_FIELDS: 32,
   MAX_FULL_TRACK_NAME:  4096,
@@ -423,13 +455,22 @@ function violation(message) {
   return MoqtWireError(message, SESSION_ERROR.PROTOCOL_VIOLATION);
 }
 
-function kvFormatError(message) {
-  return MoqtWireError(message, SESSION_ERROR.KEY_VALUE_FORMATTING_ERROR);
-}
+// The specific codes of § Session Termination Error Codes, by what failed.
+function kvError(message) { return MoqtWireError(message, SESSION_ERROR.MALFORMED_KEY_VALUE); }
+function paramError(message) { return MoqtWireError(message, SESSION_ERROR.INVALID_PARAMETER); }
+function overflow(message) { return MoqtWireError(message, SESSION_ERROR.DELTA_ENCODING_OVERFLOW); }
+function tooLong(message) { return MoqtWireError(message, SESSION_ERROR.FIELD_LENGTH_EXCEEDED); }
+function badNamespace(message) { return MoqtWireError(message, SESSION_ERROR.INVALID_TRACK_NAMESPACE); }
+function badStreamHeader(message) { return MoqtWireError(message, SESSION_ERROR.INVALID_STREAM_HEADER); }
+function badObject(message) { return MoqtWireError(message, SESSION_ERROR.MALFORMED_OBJECT); }
+function badStatus(message) { return MoqtWireError(message, SESSION_ERROR.INVALID_OBJECT_STATUS); }
+function badMessage(message) { return MoqtWireError(message, SESSION_ERROR.MALFORMED_MESSAGE); }
+function badField(message) { return MoqtWireError(message, SESSION_ERROR.INVALID_FIELD); }
+function badToken(message) { return MoqtWireError(message, SESSION_ERROR.MALFORMED_AUTH_TOKEN); }
 
 function inputError(message) {
   // Our own caller passed something that cannot be encoded. Not a peer
-  // problem, so INTERNAL_ERROR rather than PROTOCOL_VIOLATION.
+  // problem, so INTERNAL_ERROR rather than a protocol error.
   return MoqtWireError(message, SESSION_ERROR.INTERNAL_ERROR);
 }
 
@@ -449,9 +490,14 @@ var NEED_MORE = { needMore: true };
 var MAX_SAFE = Number.MAX_SAFE_INTEGER;
 var BIG_MAX_SAFE = BigInt(MAX_SAFE);
 var BIG_U64_MAX = (BigInt(1) << BigInt(64)) - BigInt(1);
+export var U64_MAX = BIG_U64_MAX;
 
 function normalize(big) {
   return big <= BIG_MAX_SAFE ? Number(big) : big;
+}
+
+export function normU64(v) {
+  return typeof v === 'bigint' ? normalize(v) : v;
 }
 
 function checkU64(v, what) {
@@ -466,21 +512,21 @@ function checkU64(v, what) {
   throw inputError(what + ' must be a number or bigint (got ' + typeof v + ')');
 }
 
-function cmpU64(a, b) {
+export function cmpU64(a, b) {
   if (typeof a === 'number' && typeof b === 'number') return a < b ? -1 : (a > b ? 1 : 0);
   var x = BigInt(a), y = BigInt(b);
   return x < y ? -1 : (x > y ? 1 : 0);
 }
 
 // a + b, or null when the sum leaves the 64-bit range.
-function addU64(a, b) {
+export function addU64(a, b) {
   if (typeof a === 'number' && typeof b === 'number' && a + b <= MAX_SAFE) return a + b;
   var s = BigInt(a) + BigInt(b);
   return s > BIG_U64_MAX ? null : normalize(s);
 }
 
 // a - b, caller guarantees a >= b.
-function subU64(a, b) {
+export function subU64(a, b) {
   if (typeof a === 'number' && typeof b === 'number') return a - b;
   return normalize(BigInt(a) - BigInt(b));
 }
@@ -618,9 +664,11 @@ export function parseVarint(bytes, offset) {
 // encoding stays minimal.
 //
 // Reader walks a [pos, end) window. In "bounded" mode (inside a control
-// message whose Length we already have) running short means the peer
-// lied about the length → PROTOCOL_VIOLATION. In unbounded mode (a stream
-// still filling up) running short means "wait for more" → NEED_MORE.
+// message whose Length we already have, or a length-prefixed block) running
+// short means the peer lied about a length: `code` says which error that
+// is — MALFORMED_MESSAGE in a control message, MALFORMED_OBJECT in an
+// object. In unbounded mode (a stream still filling up) running short
+// means "wait for more" → NEED_MORE.
 
 // Typed arrays up to 64 bytes live on the V8 heap and cost ~40 ns;
 // larger ones get an external backing store and cost 20-50x more. So
@@ -729,15 +777,16 @@ Writer.prototype.finish = function () {
 };
 
 
-function Reader(bytes, start, end, bounded) {
+function Reader(bytes, start, end, bounded, code) {
   this.bytes = bytes;
   this.pos = start;
   this.end = end;
   this.bounded = bounded;
+  this.code = code === undefined ? SESSION_ERROR.MALFORMED_MESSAGE : code;
 }
 
 Reader.prototype.short = function (what) {
-  if (this.bounded) return violation(what + ' runs past the end of its container');
+  if (this.bounded) return MoqtWireError(what + ' runs past the end of its container', this.code);
   return NEED_MORE;
 };
 
@@ -756,7 +805,7 @@ Reader.prototype.varint = function (what) {
 // as an index. A 2^60-byte length is a violation, not a BigInt.
 Reader.prototype.size = function (what) {
   var v = this.varint(what);
-  if (typeof v !== 'number') throw violation(what + ' is absurdly large');
+  if (typeof v !== 'number') throw tooLong(what + ' is absurdly large');
   return v;
 };
 
@@ -783,7 +832,7 @@ Reader.prototype.take = function (n, what) {
 
 Reader.prototype.lenBytes = function (what, max) {
   var n = this.size(what);
-  if (max !== undefined && n > max) throw violation(what + ' longer than ' + max + ' bytes');
+  if (max !== undefined && n > max) throw tooLong(what + ' longer than ' + max + ' bytes');
   return this.take(n, what);
 };
 
@@ -791,7 +840,7 @@ Reader.prototype.lenBytes = function (what, max) {
 // parent a short buffer still means "wait", so check before bounding.
 Reader.prototype.sub = function (n, what) {
   if (this.pos + n > this.end) throw this.short(what);
-  var r = new Reader(this.bytes, this.pos, this.pos + n, true);
+  var r = new Reader(this.bytes, this.pos, this.pos + n, true, this.code);
   this.pos += n;
   return r;
 };
@@ -801,10 +850,11 @@ Reader.prototype.lenSub = function (what) {
   return this.sub(this.size(what), what);
 };
 
-// Run fn(reader) over bytes[offset..]. NEED_MORE → null.
+// Run fn(reader) over bytes[offset..]. NEED_MORE → null. A stream's
+// length-prefixed blocks (Object Properties) that lie are MALFORMED_OBJECT.
 function runParse(bytes, offset, fn) {
   offset = offset || 0;
-  var r = new Reader(bytes, offset, bytes.length, false);
+  var r = new Reader(bytes, offset, bytes.length, false, SESSION_ERROR.MALFORMED_OBJECT);
   try {
     var value = fn(r);
     return { value: value, bytesRead: r.pos - offset };
@@ -872,7 +922,10 @@ function readReason(r) {
 // The 4096-byte cap covers namespace + name together, so both writers
 // and readers report the namespace byte count to the name step. A Full
 // Track Name (namespace + name) appears in SUBSCRIBE, FETCH,
-// TRACK_STATUS, PUBLISH, PUBLISH_SKIPPED and Redirect — one helper pair.
+// TRACK_STATUS, PUBLISH, PUBLISH_SKIPPED and the REDIRECT Error Detail —
+// one helper pair. § Track Naming: a Track Name has at least one byte (an
+// empty one is a PROTOCOL_VIOLATION); only a namespace request's REDIRECT
+// carries an empty one, so `allowEmpty` is for that alone.
 
 function writeNamespace(w, ns, what) {
   if (!Array.isArray(ns)) throw inputError(what + ' must be an array');
@@ -891,31 +944,33 @@ function writeNamespace(w, ns, what) {
 // Returns the fields; `sizeOut.n` receives the namespace byte count.
 function readNamespace(r, sizeOut) {
   var count = r.size('Track Namespace field count');
-  if (count > LIMITS.MAX_NAMESPACE_FIELDS) throw violation('Track Namespace has more than 32 fields');
+  if (count > LIMITS.MAX_NAMESPACE_FIELDS) throw badNamespace('Track Namespace has more than 32 fields');
   var fields = new Array(count);
   var total = 0;
   for (var i = 0; i < count; i++) {
     var b = r.lenBytes('Track Namespace field', LIMITS.MAX_FULL_TRACK_NAME);
-    if (!b.length) throw violation('empty Track Namespace field');
+    if (!b.length) throw badNamespace('empty Track Namespace field');
     total += b.length;
-    if (total > LIMITS.MAX_FULL_TRACK_NAME) throw violation('Track Namespace longer than 4096 bytes');
+    if (total > LIMITS.MAX_FULL_TRACK_NAME) throw tooLong('Track Namespace longer than 4096 bytes');
     fields[i] = b;
   }
   if (sizeOut) sizeOut.n = total;
   return fields;
 }
 
-function writeFullTrackName(w, ns, name, what) {
+function writeFullTrackName(w, ns, name, what, allowEmpty) {
   var nsBytes = writeNamespace(w, ns, what);
-  w.lenValue(name === undefined ? '' : name, what, LIMITS.MAX_FULL_TRACK_NAME - nsBytes);
+  var n = w.lenValue(name === undefined || name === null ? '' : name, what, LIMITS.MAX_FULL_TRACK_NAME - nsBytes);
+  if (!n && !allowEmpty) throw inputError(what + ': a Track Name must not be empty');
 }
 
 // Reads namespace + name into target.namespace / target.trackName.
-function readFullTrackName(r, target) {
+function readFullTrackName(r, target, allowEmpty) {
   var size = { n: 0 };
   target.namespace = readNamespace(r, size);
   var b = r.lenBytes('Track Name', LIMITS.MAX_FULL_TRACK_NAME);
-  if (size.n + b.length > LIMITS.MAX_FULL_TRACK_NAME) throw violation('Full Track Name longer than 4096 bytes');
+  if (size.n + b.length > LIMITS.MAX_FULL_TRACK_NAME) throw tooLong('Full Track Name longer than 4096 bytes');
+  if (!b.length && !allowEmpty) throw violation('empty Track Name');
   target.trackName = b;
 }
 
@@ -977,7 +1032,7 @@ function readKvps(r) {
   var prev = 0;
   while (r.remaining() > 0) {
     var type = addU64(prev, r.varint('Key-Value-Pair delta type'));
-    if (type === null) throw violation('Key-Value-Pair type exceeds 2^64-1');
+    if (type === null) throw overflow('Key-Value-Pair type exceeds 2^64-1');
     prev = type;
     var value;
     if (isOddType(type)) {
@@ -1036,33 +1091,73 @@ export function allProperties(props) {
   return out;
 }
 
-// Properties that may appear once per object (§ Immutable Properties,
-// § Prior Group ID Gap, § Prior Object ID Gap).
-var ONCE_PER_OBJECT = [PROPERTY.IMMUTABLE_PROPERTIES, PROPERTY.PRIOR_GROUP_ID_GAP, PROPERTY.PRIOR_OBJECT_ID_GAP];
+// § MOQT Properties: where each Property this library supports may
+// appear — 'track', 'object' or 'both' — and, since none of their
+// definitions allows more, that each appears at most once (§ Track and
+// Object Properties: "A Track or Object MUST NOT contain more than one
+// instance of the Property"; mutable and Immutable together count). A
+// supported Property outside its scope, or repeated, makes the track
+// malformed. Properties of other specifications (LOC, …) are not judged
+// here.
+var PROPERTY_SCOPE = {};
+PROPERTY_SCOPE[PROPERTY.OBJECT_DELIVERY_TIMEOUT] = 'both';
+PROPERTY_SCOPE[PROPERTY.SUBGROUP_DELIVERY_TIMEOUT] = 'both';
+PROPERTY_SCOPE[PROPERTY.IMMUTABLE_PROPERTIES] = 'both';
+PROPERTY_SCOPE[PROPERTY.MAX_CACHE_DURATION] = 'track';
+PROPERTY_SCOPE[PROPERTY.DEFAULT_PUBLISHER_PRIORITY] = 'track';
+PROPERTY_SCOPE[PROPERTY.DEFAULT_PUBLISHER_GROUP_ORDER] = 'track';
+PROPERTY_SCOPE[PROPERTY.DYNAMIC_GROUPS] = 'track';
+PROPERTY_SCOPE[PROPERTY.PRIOR_GROUP_ID_GAP] = 'object';
+PROPERTY_SCOPE[PROPERTY.PRIOR_OBJECT_ID_GAP] = 'object';
+
+/** § Grease: 0x7f * N + 0x9D. */
+export function isGrease(v) {
+  if (typeof v === 'bigint') return v >= BigInt(0x9D) && (v - BigInt(0x9D)) % BigInt(0x7F) === BigInt(0);
+  return v >= 0x9D && (v - 0x9D) % 0x7F === 0;
+}
 
 /**
- * What makes a property list malformed (§ Immutable Properties, § Prior
- * Group/Object ID Gap): the reason, or null. Senders refuse to send it;
- * receivers treat the track as malformed.
+ * § Mandatory to Understand Track Properties: 0x4000–0x7FFF, except the
+ * grease values in that range ("are not Mandatory Track Properties").
  */
-export function propertyListProblem(props) {
-  var seen = {}, i;
-  for (i = 0; i < (props || []).length; i++) {
-    var t = Number(props[i].type);
-    if (ONCE_PER_OBJECT.indexOf(t) >= 0) {
+export function isMandatoryProperty(t) {
+  var n = Number(t);
+  return n >= 0x4000 && n <= 0x7FFF && !isGrease(n);
+}
+
+/**
+ * What makes a property list malformed (§ Track and Object Properties,
+ * § Immutable Properties, § Prior Group/Object ID Gap, § Mandatory to
+ * Understand Track Properties): the reason, or null. `scope` is 'object'
+ * (default) or 'track'. Senders refuse to send it; receivers treat the
+ * track as malformed.
+ */
+export function propertyListProblem(props, scope) {
+  scope = scope || 'object';
+  var seen = {};
+  function one(type) {
+    var t = Number(type), sc = PROPERTY_SCOPE[t];
+    if (sc) {
       if (seen[t]) return 'property 0x' + t.toString(16) + ' more than once';
       seen[t] = true;
+      if (sc !== 'both' && sc !== scope) {
+        return (sc === 'track' ? 'Track' : 'Object') + '-only property 0x' + t.toString(16) + ' as ' +
+               (scope === 'track' ? 'a Track' : 'an Object') + ' Property';
+      }
     }
-    if (t === PROPERTY.IMMUTABLE_PROPERTIES) {
+    if (scope === 'object' && isMandatoryProperty(t)) return 'a Mandatory Track Property (0x' + t.toString(16) + ') as an Object Property';
+    return null;
+  }
+  for (var i = 0; i < (props || []).length; i++) {
+    var bad = one(props[i].type);
+    if (bad) return bad;
+    if (Number(props[i].type) === PROPERTY.IMMUTABLE_PROPERTIES) {
       var inner;
       try { inner = parseImmutable(props[i].value); } catch (e) { return 'Immutable Properties that cannot be parsed'; }
       for (var j = 0; j < inner.length; j++) {
-        var it = Number(inner[j].type);
-        if (it === PROPERTY.IMMUTABLE_PROPERTIES) return 'Immutable Properties inside Immutable Properties';
-        if (ONCE_PER_OBJECT.indexOf(it) >= 0) {
-          if (seen[it]) return 'property 0x' + it.toString(16) + ' more than once';
-          seen[it] = true;
-        }
+        if (Number(inner[j].type) === PROPERTY.IMMUTABLE_PROPERTIES) return 'Immutable Properties inside Immutable Properties';
+        bad = one(inner[j].type);
+        if (bad) return bad;
       }
     }
   }
@@ -1108,9 +1203,10 @@ function readObjectProperties(r) {
   return readKvps(r.lenSub('Object Properties'));
 }
 
-// `fail` is inputError on build, violation on parse.
-// § Object Status: 0x0, 0x3, 0x4 only ("Any other value SHOULD be treated
-// as a protocol error"); only Normal carries a payload or properties.
+// `fail` is inputError on build, badStatus (INVALID_OBJECT_STATUS) on parse.
+// § Object Status: 0x0, 0x3, 0x4 only ("any other value ... SHOULD close
+// the session with INVALID_OBJECT_STATUS"); only Normal carries a payload
+// or properties.
 function checkObjectRules(status, payloadLength, propCount, fail) {
   if (status === OBJECT_STATUS.NORMAL) return;
   if (status !== OBJECT_STATUS.END_OF_GROUP && status !== OBJECT_STATUS.END_OF_TRACK) {
@@ -1132,8 +1228,8 @@ function checkObjectRules(status, payloadLength, propCount, fail) {
 //   USE_VALUE          → type, value
 //
 // Always inside a known length (a parameter or a setup option), so the
-// value is "whatever is left". A malformed token is a
-// KEY_VALUE_FORMATTING_ERROR, not a plain violation.
+// value is "whatever is left". A token that cannot be decoded — an unknown
+// Alias Type included — is MALFORMED_AUTH_TOKEN (§ Authorization Token).
 
 function writeToken(w, tok) {
   if (!tok || typeof tok !== 'object') throw inputError('token must be an object');
@@ -1155,17 +1251,17 @@ function readToken(r) {
     var tok = { aliasType: at };
     if (at === TOKEN_ALIAS.DELETE || at === TOKEN_ALIAS.USE_ALIAS) {
       tok.alias = r.varint('Token Alias');
-      if (r.remaining()) throw kvFormatError('trailing bytes after token alias');
+      if (r.remaining()) throw badToken('trailing bytes after token alias');
       return tok;
     }
     if (at === TOKEN_ALIAS.REGISTER) tok.alias = r.varint('Token Alias');
-    else if (at !== TOKEN_ALIAS.USE_VALUE) throw kvFormatError('unknown token Alias Type ' + at);
+    else if (at !== TOKEN_ALIAS.USE_VALUE) throw badToken('unknown token Alias Type ' + at);
     tok.tokenType = r.varint('Token Type');
     tok.value = r.take(r.remaining(), 'Token Value');
     return tok;
   } catch (e) {
-    if (e && e.name === 'MoqtWireError' && e.code === SESSION_ERROR.PROTOCOL_VIOLATION) {
-      throw kvFormatError('malformed token: ' + e.message);
+    if (e && e.name === 'MoqtWireError' && e.code !== SESSION_ERROR.MALFORMED_AUTH_TOKEN) {
+      throw badToken('malformed token: ' + e.message);
     }
     throw e;
   }
@@ -1269,15 +1365,12 @@ function readRangeFilter(r, withPropertyType) {
 //   namespace       [bytes, ...]
 //   fill            [{ type, value }, ...]   (nested parameters)
 //
-// FILL_PARAMETERS: the draft says its bytes are "encoded as if they were
-// Parameters for a separate message". We read that as the full block,
-// count included (Number of Parameters + Parameters) — moq-dev/moq does
-// the same.
+// FILL_PARAMETERS (draft-23): "a Number of Parameters (vi64) followed by
+// that many Parameters" — no length prefix any more; the nested list is
+// a scope of its own (§ FILL PARAMETERS).
 //
-// LOCATION_FILTER: draft-22 switched to an explicit Location Filter Type
-// with no length prefix (changelog "Since draft-21"). moq-dev/moq still
-// sends the draft-20 length-inferred form under moqt-22; we follow the
-// draft.
+// LOCATION_FILTER: an explicit Location Filter Type, then the fields that
+// type names (no length prefix).
 //
 // The wire layer keeps parameters as a list, not a map, because range
 // filters legitimately repeat. Which parameters a message may carry and
@@ -1293,7 +1386,7 @@ var LOCATION_FILTER_FIELDS = [
 ];
 
 // § Location Filter: "If StartGroup + EndGroupDelta exceeds 2^64 - 1, the
-// endpoint MUST close the session with a PROTOCOL_VIOLATION."
+// endpoint MUST close the session with DELTA_ENCODING_OVERFLOW."
 function endGroupOverflows(f) {
   if (f.endGroupDelta === undefined || f.startGroup === undefined) return false;
   if (typeof f.startGroup === 'number' && typeof f.endGroupDelta === 'number' && f.startGroup + f.endGroupDelta <= MAX_SAFE) return false;
@@ -1321,7 +1414,7 @@ function writeParamValue(w, type, value) {
     case 'namespace':      writeNamespace(w, value, 'parameter namespace'); return;
     case 'fill':
       checkParamList(value, PARAMS_FOR.fill, 'FILL_PARAMETERS', inputError);
-      at = w.beginLength(); writeParams(w, value); w.endLength(at); return;
+      writeParams(w, value); return;
   }
   throw inputError('unknown parameter type 0x' + Number(type).toString(16));
 }
@@ -1336,24 +1429,22 @@ function readParamValue(r, type) {
     case 'locationFilter': {
       var ft = r.varint('Location Filter Type');
       var fields = LOCATION_FILTER_FIELDS[ft];
-      if (!fields) throw violation('unknown Location Filter Type ' + ft);
+      if (!fields) throw paramError('unknown Location Filter Type ' + ft);
       var v = { filterType: ft };
       for (i = 0; i < fields.length; i++) v[fields[i]] = r.varint('Location Filter field');
-      if (endGroupOverflows(v)) throw violation('StartGroup + EndGroupDelta exceeds 2^64 - 1');
+      if (endGroupOverflows(v)) throw overflow('StartGroup + EndGroupDelta exceeds 2^64 - 1');
       return v;
     }
     case 'rangeFilter':    return readRangeFilter(r, false);
     case 'propertyFilter': return readRangeFilter(r, true);
     case 'namespace':      return readNamespace(r, null);
     case 'fill': {
-      var s = r.lenSub('FILL_PARAMETERS');
-      var inner = readParams(s);
-      if (s.remaining()) throw violation('trailing bytes in FILL_PARAMETERS');
-      checkParamList(inner, PARAMS_FOR.fill, 'FILL_PARAMETERS', violation);
+      var inner = readParams(r);
+      checkParamList(inner, PARAMS_FOR.fill, 'FILL_PARAMETERS', paramError);
       return inner;
     }
   }
-  throw violation('unknown Message Parameter type 0x' + Number(type).toString(16));
+  throw paramError('unknown Message Parameter type 0x' + Number(type).toString(16));
 }
 
 function writeParams(w, list) {
@@ -1379,10 +1470,10 @@ function readParams(r) {
   var prev = 0;
   for (var i = 0; i < count; i++) {
     var type = addU64(prev, r.varint('Parameter Type Delta'));
-    if (type === null) throw violation('parameter type exceeds 2^64-1');
+    if (type === null) throw overflow('parameter type exceeds 2^64-1');
     prev = type;
     var v = readParamValue(r, type);
-    checkParamValue(type, v, violation);
+    checkParamValue(type, v, paramError);
     list.push({ type: type, value: v });
   }
   return list;
@@ -1401,13 +1492,13 @@ export function getParam(params, type, fallback) {
 //  Control messages (§ Control Messages)
 // ═══════════════════════════════════════════════════════════════════
 //
-//   { Message Type (vi64), Message Length (16), Message Body }
+//   { Message Type (vi64), Message Length (vi64), Message Body }
 //
 // One codec per message type. Field names in JS:
 //
 //   requestId, namespace, trackName, trackAlias, params, properties,
 //   options (SETUP), statusCode, streamCount, reason, errorCode,
-//   retryInterval, redirect, uri, timeout, endOfTrack, endLocation
+//   retryInterval, details, redirect, unsupportedProperties, uri, timeout
 //
 // `properties` (Track Properties) is always the tail of the body: its
 // length is "whatever is left", which is why it is last in every layout.
@@ -1440,12 +1531,6 @@ var PREFIX_BODY = {
     m.namespace = readNamespace(r, null);
     m.params = readParams(r);
   },
-};
-
-// NAMESPACE, NAMESPACE_DONE: a namespace suffix only.
-var SUFFIX_BODY = {
-  write: function (w, m) { writeNamespace(w, m.namespace, 'namespace suffix'); },
-  read:  function (r, m) { m.namespace = readNamespace(r, null); },
 };
 
 // SETUP: Setup Options as KVPs spanning the whole body. Unknown options
@@ -1522,28 +1607,20 @@ BODY[MSG.PUBLISH_STATE_NOTIFY] = {
   read:  function (r, m) { m.params = readParams(r); },
 };
 
-BODY[MSG.FETCH_OK] = {
-  write: function (w, m) {
-    w.u8(m.endOfTrack ? 1 : 0);
-    writeLocation(w, m.endLocation, 'endLocation');
-    writeParams(w, m.params);
-    writeKvps(w, m.properties, 'track property');
-  },
-  read: function (r, m) {
-    var eot = r.u8('End Of Track');
-    if (eot > 1) throw violation('End Of Track must be 0 or 1');
-    m.endOfTrack = eot === 1;
-    m.endLocation = readLocation(r);
-    m.params = readParams(r);
-    m.properties = readKvps(r);
-  },
-};
-
 BODY[MSG.PUBLISH_NAMESPACE]   = PREFIX_BODY;
 BODY[MSG.SUBSCRIBE_NAMESPACE] = PREFIX_BODY;
 BODY[MSG.SUBSCRIBE_TRACKS]    = PREFIX_BODY;
-BODY[MSG.NAMESPACE]           = SUFFIX_BODY;
-BODY[MSG.NAMESPACE_DONE]      = SUFFIX_BODY;
+
+// NAMESPACE: a namespace suffix, then Parameters (draft-23); sent again
+// when they change. NAMESPACE_DONE: the suffix only.
+BODY[MSG.NAMESPACE] = {
+  write: function (w, m) { writeNamespace(w, m.namespace, 'namespace suffix'); writeParams(w, m.params); },
+  read:  function (r, m) { m.namespace = readNamespace(r, null); m.params = readParams(r); },
+};
+BODY[MSG.NAMESPACE_DONE] = {
+  write: function (w, m) { writeNamespace(w, m.namespace, 'namespace suffix'); },
+  read:  function (r, m) { m.namespace = readNamespace(r, null); },
+};
 
 BODY[MSG.PUBLISH_SKIPPED] = {
   write: function (w, m) { writeFullTrackName(w, m.namespace, m.trackName, 'skipped'); },
@@ -1560,25 +1637,74 @@ BODY[MSG.REQUEST_OK] = {
   read:  function (r, m) { m.params = readParams(r); m.properties = readKvps(r); },
 };
 
-// REQUEST_ERROR carries a Redirect only when the code is REDIRECT.
+// ── REQUEST_ERROR and its Error Details (§ REQUEST_ERROR, § Error Details) ──
+//
+//   { Error Code, Retry Interval, Error Reason, Error Details (KVPs) }
+//
+// In JS: details — every Error Detail as received [{ type, value }];
+// redirect — the REDIRECT detail, decoded ({ uri, namespace, trackName }),
+// read only when the code is REDIRECT ("MUST ignore a known Error Detail
+// type that accompanies an Error Code it is not defined for");
+// unsupportedProperties — the UNSUPPORTED_PROPERTY details' Property
+// Types, read only with UNSUPPORTED_EXTENSION. Building takes the same
+// fields (and `details` for raw extra ones).
+//
+// The REDIRECT detail's Track Name is empty for a namespace request and
+// not otherwise; which applies is the session's to judge (it knows the
+// request), so both are read here.
+
+function buildRedirect(rd) {
+  var w = new Writer();
+  w.lenValue(rd.uri || '', 'redirect uri');
+  writeFullTrackName(w, rd.namespace || [], rd.trackName, 'redirect', true);
+  return w.finish();
+}
+
+function parseRedirect(value) {
+  if (!(value instanceof Uint8Array)) throw kvError('REDIRECT Error Detail is not bytes');
+  var r = new Reader(value, 0, value.length, true, SESSION_ERROR.MALFORMED_KEY_VALUE);
+  var rd = { uri: toText(r.lenBytes('Connect URI')) };
+  readFullTrackName(r, rd, true);
+  if (r.remaining()) throw kvError('trailing bytes in the REDIRECT Error Detail');
+  return rd;
+}
+
 BODY[MSG.REQUEST_ERROR] = {
   write: function (w, m) {
     w.varint(m.errorCode, 'errorCode');
     w.varint(m.retryInterval || 0, 'retryInterval');
     writeReason(w, m.reason);
-    if (m.errorCode === REQUEST_ERROR.REDIRECT) {
-      var rd = m.redirect || {};
-      w.lenValue(rd.uri || '', 'redirect uri');
-      writeFullTrackName(w, rd.namespace || [], rd.trackName, 'redirect');
+    var details = (m.details || []).filter(function (d) {
+      return d.type !== ERROR_DETAIL.REDIRECT && d.type !== ERROR_DETAIL.UNSUPPORTED_PROPERTY;
+    });
+    if (m.redirect) {
+      if (m.errorCode !== REQUEST_ERROR.REDIRECT) throw inputError('a REDIRECT Error Detail goes only with REDIRECT');
+      details.push({ type: ERROR_DETAIL.REDIRECT, value: buildRedirect(m.redirect) });
+    } else if (m.errorCode === REQUEST_ERROR.REDIRECT) {
+      throw inputError('REDIRECT needs its REDIRECT Error Detail (redirect)');
     }
+    (m.unsupportedProperties || []).forEach(function (t) {
+      if (m.errorCode !== REQUEST_ERROR.UNSUPPORTED_EXTENSION) throw inputError('UNSUPPORTED_PROPERTY goes only with UNSUPPORTED_EXTENSION');
+      details.push({ type: ERROR_DETAIL.UNSUPPORTED_PROPERTY, value: t });
+    });
+    writeKvps(w, details, 'error detail');
   },
   read: function (r, m) {
     m.errorCode = r.varint('Error Code');
     m.retryInterval = r.varint('Retry Interval');
     m.reason = readReason(r);
+    m.details = readKvps(r);
     if (m.errorCode === REQUEST_ERROR.REDIRECT) {
-      m.redirect = { uri: toText(r.lenBytes('Connect URI')) };
-      readFullTrackName(r, m.redirect);
+      var rd = null;
+      for (var i = 0; i < m.details.length && !rd; i++) {
+        if (m.details[i].type === ERROR_DETAIL.REDIRECT) rd = parseRedirect(m.details[i].value);
+      }
+      if (!rd) throw badMessage('REDIRECT without a REDIRECT Error Detail');
+      m.redirect = rd;
+    }
+    if (m.errorCode === REQUEST_ERROR.UNSUPPORTED_EXTENSION) {
+      m.unsupportedProperties = m.details.filter(function (d) { return d.type === ERROR_DETAIL.UNSUPPORTED_PROPERTY; })
+        .map(function (d) { return d.value; });
     }
   },
 };
@@ -1588,26 +1714,28 @@ BODY[MSG.REQUEST_ERROR] = {
  *
  *   buildMessage({ type: MSG.SUBSCRIBE, requestId: 0,
  *                  namespace: ['live', 'room1'], trackName: 'video',
- *                  params: [{ type: PARAM.FORWARD, value: 1 }] })
+ *                  params: [{ type: PARAM.PAUSED, value: 1 }] })
  *
- * Message Length is a fixed 16-bit field, so it is reserved up front and
- * filled in after the body is written — the body is never copied.
+ * `maxLength`: the receiver's MAX_CONTROL_MESSAGE_SIZE, when the caller
+ * wants it enforced (§ Control Messages: "MUST NOT send a control message
+ * with a length larger than the peer's MAX_CONTROL_MESSAGE_SIZE").
+ * Message Length is a varint: one byte is reserved and the body shifted
+ * only when its length needs more (endLength).
  */
-export function buildMessage(m) {
+export function buildMessage(m, maxLength) {
   if (!m || typeof m.type !== 'number') throw inputError('message.type is required');
   var codec = BODY[m.type];
   if (!codec) throw inputError('unknown message type 0x' + m.type.toString(16));
   if (m.params) checkParamList(m.params, PARAMS_ALLOWED[m.type], MSG_NAMES[m.type], inputError);
   var w = new Writer();
   w.varint(m.type);
-  var lenAt = w.pos;
-  w.ensure(2);
-  w.pos += 2;
+  var at = w.beginLength();
   codec.write(w, m);
-  var len = w.pos - lenAt - 2;
-  if (len > LIMITS.MAX_CONTROL_MESSAGE) throw inputError('control message body over 65535 bytes');
-  w.buf[lenAt] = len >>> 8;
-  w.buf[lenAt + 1] = len & 0xFF;
+  var len = w.pos - at - 1;
+  if (maxLength !== undefined && len > maxLength) {
+    throw inputError(MSG_NAMES[m.type] + ' of ' + len + ' bytes, over the peer\'s MAX_CONTROL_MESSAGE_SIZE ' + maxLength);
+  }
+  w.endLength(at);
   return w.finish();
 }
 
@@ -1615,22 +1743,28 @@ export function buildMessage(m) {
  * Parse one control message from a control or request stream buffer.
  * Returns null until the whole message (header + Length bytes) is in.
  * The result's `bytesRead` is how much to drop from the stream buffer.
+ * `maxLength`: our MAX_CONTROL_MESSAGE_SIZE (default 65535); a longer
+ * message is FIELD_LENGTH_EXCEEDED as soon as its Length is read.
  */
-export function parseMessage(bytes, offset) {
+export function parseMessage(bytes, offset, maxLength) {
   offset = offset || 0;
+  var max = maxLength === undefined ? LIMITS.MAX_CONTROL_MESSAGE : maxLength;
   var head = runParse(bytes, offset, function (r) {
-    return { type: r.varint('Message Type'), length: r.u16('Message Length'), at: r.pos };
+    var t = r.varint('Message Type');
+    var len = r.varint('Message Length');
+    if (typeof len !== 'number' || len > max) throw tooLong('control message of ' + len + ' bytes, over MAX_CONTROL_MESSAGE_SIZE ' + max);
+    return { type: t, length: len, at: r.pos };
   });
   if (!head) return null;
   var h = head.value;
   if (h.at + h.length > bytes.length) return null;   // body not complete yet
   var codec = typeof h.type === 'number' ? BODY[h.type] : undefined;
-  if (!codec) throw violation('unknown control message type 0x' + Number(h.type).toString(16));
-  var r = new Reader(bytes, h.at, h.at + h.length, true);
+  if (!codec) throw MoqtWireError('unknown control message type 0x' + Number(h.type).toString(16), SESSION_ERROR.UNEXPECTED_MESSAGE);
+  var r = new Reader(bytes, h.at, h.at + h.length, true, SESSION_ERROR.MALFORMED_MESSAGE);
   var m = { type: h.type };
   codec.read(r, m);
-  if (r.remaining() !== 0) throw violation(MSG_NAMES[h.type] + ' body shorter than its Length');
-  if (m.params) checkParamList(m.params, PARAMS_ALLOWED[h.type], MSG_NAMES[h.type], violation);
+  if (r.remaining() !== 0) throw badMessage(MSG_NAMES[h.type] + ' body shorter than its Length');
+  if (m.params) checkParamList(m.params, PARAMS_ALLOWED[h.type], MSG_NAMES[h.type], paramError);
   if (TRACK_PROPERTY_MESSAGES[h.type]) checkTrackProperties(m.properties);
   return { value: m, bytesRead: head.bytesRead + h.length };
 }
@@ -1651,7 +1785,7 @@ export function parseStreamType(bytes, offset) {
   if (!res) return null;
   var t = res.value;
   var kind = classifyStreamType(t);
-  if (!kind) throw violation('unknown unidirectional stream type 0x' + Number(t).toString(16));
+  if (!kind) throw badStreamHeader('unknown unidirectional stream type 0x' + Number(t).toString(16));
   return { value: { type: t, kind: kind }, bytesRead: res.bytesRead };
 }
 
@@ -1703,10 +1837,10 @@ export function buildSubgroupHeader(h) {
 export function parseSubgroupHeader(bytes, offset) {
   return runParse(bytes, offset, function (r) {
     var flags = r.varint('Subgroup Type Flags');
-    if (typeof flags !== 'number' || flags >= 0x80) throw violation('SUBGROUP_HEADER flags must be below 128');
-    if (!(flags & SUBGROUP_FLAG.MARKER)) throw violation('SUBGROUP_HEADER flags without bit 0x10');
+    if (typeof flags !== 'number' || flags >= 0x80) throw badStreamHeader('SUBGROUP_HEADER flags must be below 128');
+    if (!(flags & SUBGROUP_FLAG.MARKER)) throw badStreamHeader('SUBGROUP_HEADER flags without bit 0x10');
     var mode = (flags & SUBGROUP_FLAG.SUBGROUP_ID_MASK) >> 1;
-    if (mode === 3) throw violation('reserved SUBGROUP_ID_MODE 0b11');
+    if (mode === 3) throw badStreamHeader('reserved SUBGROUP_ID_MODE 0b11');
 
     var h = {
       flags: flags,
@@ -1779,14 +1913,14 @@ function readSubgroupObjectHeader(r, header, prevObjectId) {
   if (prevObjectId !== undefined && prevObjectId !== null) {
     id = addU64(prevObjectId, delta);
     if (id !== null) id = addU64(id, 1);
-    if (id === null) throw violation('Object ID exceeds 2^64-1');
+    if (id === null) throw overflow('Object ID exceeds 2^64-1');
   }
   var o = { objectId: id, properties: NO_PROPS, status: OBJECT_STATUS.NORMAL, payloadLength: 0 };
   if (header.hasProperties) o.properties = readObjectProperties(r);
   o.payloadLength = r.size('Object Payload Length');
   if (o.payloadLength === 0) {
     o.status = r.varint('Object Status');
-    checkObjectRules(o.status, 0, o.properties.length, violation);
+    checkObjectRules(o.status, 0, o.properties.length, badStatus);
   }
   return o;
 }
@@ -1862,15 +1996,19 @@ export function buildDatagram(d) {
 
 export function parseDatagram(bytes, offset) {
   offset = offset || 0;
-  var r = new Reader(bytes, offset, bytes.length, true);
+  // No whole type at the start (an empty datagram, a cut varint): not a
+  // datagram type we know — INVALID_STREAM_HEADER (§ Data Streams and
+  // Datagrams); what is short after a valid type is MALFORMED_OBJECT.
+  var r = new Reader(bytes, offset, bytes.length, true, SESSION_ERROR.INVALID_STREAM_HEADER);
   var flags = r.varint('Datagram Type Flags');
+  r.code = SESSION_ERROR.MALFORMED_OBJECT;
   if (flags === PADDING_DATAGRAM) return { value: { padding: true }, bytesRead: bytes.length - offset };
   // Check the range first: bitwise ops truncate to 32 bits.
   if (typeof flags !== 'number' || flags >= 0x80 || (flags & ~DATAGRAM_KNOWN_BITS)) {
-    throw violation('invalid OBJECT_DATAGRAM flags 0x' + Number(flags).toString(16));
+    throw badStreamHeader('invalid OBJECT_DATAGRAM flags 0x' + Number(flags).toString(16));
   }
   if ((flags & DATAGRAM_FLAG.STATUS) && (flags & DATAGRAM_FLAG.END_OF_GROUP)) {
-    throw violation('OBJECT_DATAGRAM with both STATUS and END_OF_GROUP');
+    throw badStreamHeader('OBJECT_DATAGRAM with both STATUS and END_OF_GROUP');
   }
   var d = {
     trackAlias: r.varint('Track Alias'),
@@ -1886,12 +2024,12 @@ export function parseDatagram(bytes, offset) {
   if (!(flags & DATAGRAM_FLAG.DEFAULT_PRIORITY)) d.publisherPriority = r.u8('Publisher Priority');
   if (flags & DATAGRAM_FLAG.PROPERTIES) {
     d.properties = readObjectProperties(r);
-    if (!d.properties.length) throw violation('OBJECT_DATAGRAM PROPERTIES flag with zero length');
+    if (!d.properties.length) throw badObject('OBJECT_DATAGRAM PROPERTIES flag with zero length');
   }
   if (flags & DATAGRAM_FLAG.STATUS) {
     d.status = r.varint('Object Status');
-    checkObjectRules(d.status, r.remaining(), d.properties.length, violation);
-    if (r.remaining()) throw violation('payload after Object Status in a datagram');
+    checkObjectRules(d.status, 0, d.properties.length, badStatus);
+    if (r.remaining()) throw badObject('bytes after the Object Status in a datagram');
   } else {
     d.payload = r.take(r.remaining(), 'Object Payload');
   }
@@ -2117,7 +2255,7 @@ export function namespaceHasPrefix(namespace, prefix) {
   return true;
 }
 
-/** Two prefixes overlap when one is a prefix of the other (PREFIX_OVERLAP). */
+/** Two prefixes overlap when one is a prefix of the other. */
 export function namespacesOverlap(a, b) {
   return namespaceHasPrefix(a, b) || namespaceHasPrefix(b, a);
 }
@@ -2148,35 +2286,53 @@ export function isDotNamespace(namespace) {
 //
 // A fetch stream — a FETCH response or a subscription's fill — is
 //   FETCH_HEADER { Type 0x5, Request ID }
-// followed by objects, each
-//   { Serialization Flags, [Group ID Delta], [Subgroup ID],
-//     [Object ID Delta], [Publisher Priority (8)], [Properties],
-//     Object Payload Length, [Payload] }
-// or an End of Range marker (Flags 0x8C / 0x10C / 0x20C, Group ID,
-// Object ID): every Location after the prior object up to that one,
-// inclusive, does not exist / is unknown / timed out.
+// followed by entries, each one of
+//   an object   { Serialization Flags (< 128), [Group ID Delta],
+//                 [Subgroup ID], [Object ID Delta], [Publisher Priority (8)],
+//                 [Properties], Object Payload Length, [Payload] }
+//   End of Range { Flags 0x8C / 0x10C / 0x20C / 0x40C, Group ID Delta,
+//                 Object ID Delta }: every Location after the prior entry
+//                 up to the one decoded, inclusive, does not exist / is
+//                 Unknown / timed out / is Gone
+//   End of Group (0x80), End of Track (0x81): no fields — the prior Object
+//                 is the last of its Group / of the Track.
 //
-// Fields left out are inherited from the prior object, so both sides
-// carry a `prior` — null before the first object:
+// Fields left out are inherited from the prior entry, so both sides carry
+// a `prior` — null before the first entry:
 //   { groupId, subgroupId, objectId, priority }
 // subgroupId and priority are those of the last real object (an End of
 // Range does not change them); subgroupId is null after a datagram object.
+// After End of Group / End of Track the prior Object ID is 2^64 - 1
+// (§ Prior Object Fields), so the next entry has to start a new group.
 //
-// Group IDs step in the request's group order: ascending, a Group ID
-// Delta d means prior + d + 1; descending, prior − (d + 1).
+// Objects (§ Fetch Header): the first carries absolute IDs. A Group ID
+// Delta d steps in the request's group order — prior + d + 1 ascending,
+// prior − (d + 1) descending — and then the Object ID Delta is the
+// absolute Object ID. Within the group, an Object ID Delta d means
+// prior + d + 2 (draft-23: + 1 is what leaving the field out says).
 //
-// End of Range Group ID / Object ID are absolute here. The draft says
-// only that "the Group ID and Object ID fields are present"; read as
-// deltas, the +1 rule could never name a Location in the prior object's
-// own group — the most common range to mark. (moq-dev/moq parses the
-// marker but does not act on it.)
+// End of Range (§ ID Decoding): absolute when it is the first entry;
+// otherwise the Group ID is prior ± Group ID Delta (no + 1), and with a
+// Group ID Delta of 0 the Object ID is prior + Object ID Delta + 1, else
+// the Object ID Delta is the absolute Object ID.
+//
+// Overflows are DELTA_ENCODING_OVERFLOW; references to a prior entry that
+// does not exist, and unknown indicators, MALFORMED_OBJECT. These
+// encodings cannot go backwards, so the stream order holds by itself.
 //
 // In JS an object is
 //   { groupId, subgroupId (null = datagram), objectId, publisherPriority,
 //     properties, payload }
-// and a marker is { range: FETCH_RANGE.*, groupId, objectId }.
+// an End of Range { range: FETCH_RANGE.*, groupId, objectId }, and an
+// End of Group / Track { end: FETCH_END.*, groupId, objectId } (the
+// prior Location, as parsed; groupId and objectId are ignored when built).
 
-export var FETCH_RANGE = { NONEXISTENT: 0x8C, UNKNOWN: 0x10C, TIMED_OUT: 0x20C };
+export var FETCH_RANGE = { NONEXISTENT: 0x8C, UNKNOWN: 0x10C, TIMED_OUT: 0x20C, GONE: 0x40C };
+export var FETCH_END = { GROUP: 0x80, TRACK: 0x81 };
+
+function isFetchRange(v) {
+  return v === FETCH_RANGE.NONEXISTENT || v === FETCH_RANGE.UNKNOWN || v === FETCH_RANGE.TIMED_OUT || v === FETCH_RANGE.GONE;
+}
 
 var FETCH_FLAG = {
   SUBGROUP_MASK: 0x03,   // 0: zero, 1: prior, 2: prior + 1, 3: present
@@ -2197,7 +2353,7 @@ export function buildFetchHeader(requestId) {
 export function parseFetchHeader(bytes, offset) {
   return runParse(bytes, offset, function (r) {
     var t = r.varint('Stream Type');
-    if (t !== STREAM_TYPE.FETCH_HEADER) throw violation('not a FETCH_HEADER stream');
+    if (t !== STREAM_TYPE.FETCH_HEADER) throw badStreamHeader('not a FETCH_HEADER stream');
     return { requestId: r.varint('Request ID') };
   });
 }
@@ -2205,22 +2361,34 @@ export function parseFetchHeader(bytes, offset) {
 /**
  * Bytes of one fetch-stream entry up to (not including) the payload.
  * @param prior       prior state (null before the first entry)
- * @param o           an object or an End of Range marker
+ * @param o           an object, an End of Range, or an End of Group / Track
  * @param descending  the stream's group order
  */
 export function buildFetchObjectHeader(prior, o, descending) {
   var w = new Writer(32);
+
+  if (o.end !== undefined) {
+    if (o.end !== FETCH_END.GROUP && o.end !== FETCH_END.TRACK) throw inputError('unknown End of Group / Track kind ' + o.end);
+    if (!prior) throw inputError('End of Group / End of Track needs a prior object');
+    w.varint(o.end);
+    return w.finish();
+  }
+
   var g = checkU64(o.groupId, 'groupId');
   var id = checkU64(o.objectId, 'objectId');
 
   if (o.range !== undefined) {
-    if (o.range !== FETCH_RANGE.NONEXISTENT && o.range !== FETCH_RANGE.UNKNOWN && o.range !== FETCH_RANGE.TIMED_OUT) {
-      throw inputError('unknown End of Range kind ' + o.range);
-    }
-    if (prior) checkFetchOrder(prior, g, id, descending, inputError);
+    if (!isFetchRange(o.range)) throw inputError('unknown End of Range kind ' + o.range);
     w.varint(o.range);
-    w.varint(g);
-    w.varint(id);
+    if (!prior) { w.varint(g); w.varint(id); return w.finish(); }
+    checkFetchOrder(prior, g, id, descending, inputError);
+    if (cmpU64(g, prior.groupId) === 0) {
+      w.varint(0);
+      w.varint(subU64(subU64(id, prior.objectId), 1));
+    } else {
+      w.varint(descending ? subU64(prior.groupId, g) : subU64(g, prior.groupId));
+      w.varint(id);
+    }
     return w.finish();
   }
 
@@ -2239,8 +2407,8 @@ export function buildFetchObjectHeader(prior, o, descending) {
     if (cmpU64(g, prior.groupId) !== 0) {
       groupDelta = descending ? subU64(subU64(prior.groupId, g), 1) : subU64(subU64(g, prior.groupId), 1);
       objectDelta = id;                                   // absolute in a new group
-    } else if (cmpU64(id, addU64(prior.objectId, 1)) !== 0) {
-      objectDelta = subU64(id, prior.objectId);
+    } else if (!nextIs(id, prior.objectId)) {
+      objectDelta = subU64(subU64(id, prior.objectId), 2);   // § Fetch Header: prior + delta + 2
     }
   }
   if (groupDelta !== null) flags |= FETCH_FLAG.GROUP_ID;
@@ -2250,7 +2418,7 @@ export function buildFetchObjectHeader(prior, o, descending) {
   if (datagram) flags |= FETCH_FLAG.DATAGRAM;
   else if (cmpU64(sg, 0) === 0) flags |= 0x00;
   else if (prior && prior.subgroupId !== null && prior.subgroupId !== undefined && cmpU64(sg, prior.subgroupId) === 0) flags |= 0x01;
-  else if (prior && prior.subgroupId !== null && prior.subgroupId !== undefined && cmpU64(sg, addU64(prior.subgroupId, 1)) === 0) flags |= 0x02;
+  else if (prior && prior.subgroupId !== null && prior.subgroupId !== undefined && nextIs(sg, prior.subgroupId)) flags |= 0x02;
   else { flags |= 0x03; sgField = sg; }
 
   if (!prior || prior.priority === undefined || prior.priority !== prio) flags |= FETCH_FLAG.PRIORITY;
@@ -2267,7 +2435,14 @@ export function buildFetchObjectHeader(prior, o, descending) {
   return w.finish();
 }
 
-// Fetch streams are in group order, then Object ID order.
+// b + 1 === a, also when b is 2^64 - 1 (nothing follows it).
+function nextIs(a, b) {
+  var n = addU64(b, 1);
+  return n !== null && cmpU64(a, n) === 0;
+}
+
+// Fetch streams are in group order, then Object ID order (what we build;
+// what we parse cannot be out of order — see above).
 function checkFetchOrder(prior, g, id, descending, fail) {
   var c = cmpU64(g, prior.groupId);
   if (c === 0) {
@@ -2277,8 +2452,12 @@ function checkFetchOrder(prior, g, id, descending, fail) {
   }
 }
 
-/** Prior state after `o` (an object or a marker). */
+/** Prior state after `o` (an object, an End of Range, an End of Group / Track). */
 export function nextFetchPrior(prior, o) {
+  if (o.end !== undefined) {
+    return { groupId: prior.groupId, objectId: normalize(BIG_U64_MAX),
+             subgroupId: prior.subgroupId, priority: prior.priority };
+  }
   if (o.range !== undefined) {
     return { groupId: o.groupId, objectId: o.objectId,
              subgroupId: prior ? prior.subgroupId : undefined,
@@ -2291,28 +2470,45 @@ export function nextFetchPrior(prior, o) {
 
 function readFetchObjectHeader(r, prior, descending) {
   var flags = r.varint('Serialization Flags');
-  if (typeof flags !== 'number') throw violation('invalid Serialization Flags');
+  if (typeof flags !== 'number') throw badObject('invalid Serialization Flags');
   if (flags >= 0x80) {
-    if (flags !== FETCH_RANGE.NONEXISTENT && flags !== FETCH_RANGE.UNKNOWN && flags !== FETCH_RANGE.TIMED_OUT) {
-      throw violation('invalid Serialization Flags 0x' + flags.toString(16));
+    if (flags === FETCH_END.GROUP || flags === FETCH_END.TRACK) {
+      if (!prior) throw badObject('End of Group / End of Track before any object');
+      return { end: flags, groupId: prior.groupId, objectId: prior.objectId };
     }
-    var m = { range: flags, groupId: r.varint('End of Range Group ID'), objectId: r.varint('End of Range Object ID') };
-    if (prior) checkFetchOrder(prior, m.groupId, m.objectId, descending, violation);
+    if (!isFetchRange(flags)) throw badObject('invalid Serialization Flags 0x' + flags.toString(16));
+    var gd = r.varint('End of Range Group ID Delta'), od = r.varint('End of Range Object ID Delta');
+    var m = { range: flags, groupId: gd, objectId: od };
+    if (prior) {
+      if (descending) {
+        if (cmpU64(prior.groupId, gd) < 0) throw overflow('End of Range Group ID below 0');
+        m.groupId = subU64(prior.groupId, gd);
+      } else {
+        m.groupId = addU64(prior.groupId, gd);
+        if (m.groupId === null) throw overflow('End of Range Group ID exceeds 2^64-1');
+      }
+      if (cmpU64(gd, 0) === 0) {
+        m.objectId = addU64(prior.objectId, od);
+        if (m.objectId !== null) m.objectId = addU64(m.objectId, 1);
+        if (m.objectId === null) throw overflow('End of Range Object ID exceeds 2^64-1');
+      }
+    }
     return m;
   }
   var refsPrior = !(flags & FETCH_FLAG.GROUP_ID) || !(flags & FETCH_FLAG.OBJECT_ID) || !(flags & FETCH_FLAG.PRIORITY) ||
                   (!(flags & FETCH_FLAG.DATAGRAM) && ((flags & 3) === 1 || (flags & 3) === 2));
-  if (!prior && refsPrior) throw violation('first fetch object refers to a prior object');
+  if (!prior && refsPrior) throw badObject('first fetch object refers to a prior object');
 
   var o = { groupId: null, subgroupId: null, objectId: null, publisherPriority: undefined,
             properties: NO_PROPS, payloadLength: 0 };
   if (flags & FETCH_FLAG.GROUP_ID) {
-    var gd = r.varint('Group ID Delta');
-    if (!prior) o.groupId = gd;
+    var gdelta = r.varint('Group ID Delta');
+    if (!prior) o.groupId = gdelta;
     else {
-      var step = addU64(gd, 1);
-      o.groupId = descending ? (cmpU64(prior.groupId, step) < 0 ? null : subU64(prior.groupId, step)) : addU64(prior.groupId, step);
-      if (o.groupId === null) throw violation('fetch Group ID out of range');
+      var step = addU64(gdelta, 1);
+      o.groupId = step === null ? null
+        : (descending ? (cmpU64(prior.groupId, step) < 0 ? null : subU64(prior.groupId, step)) : addU64(prior.groupId, step));
+      if (o.groupId === null) throw overflow('fetch Group ID out of range');
     }
   } else {
     o.groupId = prior.groupId;
@@ -2322,32 +2518,36 @@ function readFetchObjectHeader(r, prior, descending) {
     if (mode === 0) o.subgroupId = 0;
     else if (mode === 3) o.subgroupId = r.varint('Subgroup ID');
     else {
-      if (prior.subgroupId === null || prior.subgroupId === undefined) throw violation('fetch object refers to a prior Subgroup ID that does not exist');
+      if (prior.subgroupId === null || prior.subgroupId === undefined) throw badObject('fetch object refers to a prior Subgroup ID that does not exist');
       o.subgroupId = mode === 1 ? prior.subgroupId : addU64(prior.subgroupId, 1);
+      if (o.subgroupId === null) throw overflow('Subgroup ID exceeds 2^64-1');
     }
   }
   if (flags & FETCH_FLAG.OBJECT_ID) {
-    var od = r.varint('Object ID Delta');
-    o.objectId = (flags & FETCH_FLAG.GROUP_ID) ? od : addU64(prior.objectId, od);
+    var odelta = r.varint('Object ID Delta');
+    if (flags & FETCH_FLAG.GROUP_ID) o.objectId = odelta;
+    else {
+      o.objectId = addU64(prior.objectId, odelta);
+      if (o.objectId !== null) o.objectId = addU64(o.objectId, 2);
+    }
   } else {
     o.objectId = addU64(prior.objectId, 1);
   }
-  if (o.objectId === null) throw violation('Object ID exceeds 2^64-1');
+  if (o.objectId === null) throw overflow('Object ID exceeds 2^64-1');
   if (flags & FETCH_FLAG.PRIORITY) o.publisherPriority = r.u8('Publisher Priority');
   else {
-    if (prior.priority === undefined) throw violation('fetch object refers to a prior Priority that does not exist');
+    if (prior.priority === undefined) throw badObject('fetch object refers to a prior Priority that does not exist');
     o.publisherPriority = prior.priority;
   }
   if (flags & FETCH_FLAG.PROPERTIES) o.properties = readObjectProperties(r);
   o.payloadLength = r.size('Object Payload Length');
-  if (prior) checkFetchOrder(prior, o.groupId, o.objectId, descending, violation);
   return o;
 }
 
 /**
  * The mirror of buildFetchObjectHeader: an object (with payloadLength —
- * the payload bytes follow) or an End of Range marker. null when more
- * bytes are needed.
+ * the payload bytes follow), an End of Range, or an End of Group / Track.
+ * null when more bytes are needed.
  */
 export function parseFetchObjectHeader(bytes, offset, prior, descending) {
   return runParse(bytes, offset, function (r) { return readFetchObjectHeader(r, prior, descending); });
@@ -2364,42 +2564,55 @@ export function parseFetchObjectHeader(bytes, offset, prior, descending) {
  */
 export function resolveLocationFilter(filter, largest, forFetch) {
   var ft = filter ? filter.filterType : LOCATION_FILTER.NONE;
-  var next = largest ? { group: largest.group, object: largest.object + 1 } : { group: 0, object: 0 };
+  // Locations are 64-bit: a field past 2^53 is a BigInt (and a sum may
+  // pass 2^64 - 1, "past the last Object"), so the arithmetic is exact.
+  var next = largest ? { group: largest.group, object: addExact(largest.object, 1) } : { group: 0, object: 0 };
   var start, end = null;
   switch (ft) {
     case LOCATION_FILTER.NONE:        start = { group: 0, object: 0 }; break;
     case LOCATION_FILTER.NEXT_OBJECT: start = next; break;
     case LOCATION_FILTER.RELATIVE_START_GROUP: {
-      var base = largest ? largest.group + 1 : 0;
-      start = { group: Math.max(0, base - filter.startGroup), object: 0 };
+      var base = largest ? addExact(largest.group, 1) : 0;
+      start = { group: cmpU64(base, filter.startGroup) > 0 ? subU64(base, filter.startGroup) : 0, object: 0 };
       break;
     }
     case LOCATION_FILTER.START:
       start = { group: filter.startGroup, object: filter.startObject }; break;
     case LOCATION_FILTER.START_END_GROUP:
       start = { group: filter.startGroup, object: filter.startObject };
-      end = { group: filter.startGroup + filter.endGroupDelta, object: null }; break;
+      end = { group: addExact(filter.startGroup, filter.endGroupDelta), object: null }; break;
     case LOCATION_FILTER.START_END_OBJECT:
       start = { group: filter.startGroup, object: filter.startObject };
-      end = { group: filter.startGroup + filter.endGroupDelta, object: filter.endObject }; break;
+      end = { group: addExact(filter.startGroup, filter.endGroupDelta), object: filter.endObject }; break;
     default: throw inputError('unknown location filter type ' + ft);
   }
   if (forFetch) {
     if (!largest) return null;
-    if (!end || end.group > largest.group || (end.group === largest.group && (end.object === null || end.object > largest.object))) {
+    var eg = end ? cmpU64(end.group, largest.group) : 1;
+    if (!end || eg > 0 || (eg === 0 && (end.object === null || cmpU64(end.object, largest.object) > 0))) {
       end = { group: largest.group, object: largest.object };
     }
-    if (start.group > end.group || (start.group === end.group && start.object > end.object)) return null;
+    // end.object null: the whole of that group (an End Group before Largest's).
+    var sg = cmpU64(start.group, end.group);
+    if (sg > 0 || (sg === 0 && end.object !== null && cmpU64(start.object, end.object) > 0)) return null;
   }
   return { start: start, end: end };
 }
 
+// a + b, exact: a BigInt when it passes 2^53 - 1 (also past 2^64 - 1).
+export function addExact(a, b) {
+  if (typeof a === 'number' && typeof b === 'number' && a + b <= MAX_SAFE) return a + b;
+  return normalize(BigInt(a) + BigInt(b));
+}
+
 /** Does Location {group, object} fall in a resolved range? */
 export function inLocationRange(range, group, object) {
-  if (group < range.start.group || (group === range.start.group && object < range.start.object)) return false;
+  var sg = cmpU64(group, range.start.group);
+  if (sg < 0 || (sg === 0 && cmpU64(object, range.start.object) < 0)) return false;
   if (!range.end) return true;
-  if (group > range.end.group) return false;
-  return !(group === range.end.group && range.end.object !== null && object > range.end.object);
+  var eg = cmpU64(group, range.end.group);
+  if (eg > 0) return false;
+  return !(eg === 0 && range.end.object !== null && cmpU64(object, range.end.object) > 0);
 }
 
 
@@ -2448,29 +2661,52 @@ function isIPv4(s) {
  * or null. Gives { host, port } through `out` when given.
  */
 export function authorityProblem(a, out) {
-  if (typeof a !== 'string') return 'not a string';
-  if (a.indexOf('@') >= 0) return 'userinfo is not allowed';
+  var p = checkAuthority(a, out);
+  return p ? p.reason : null;
+}
+
+/**
+ * The same, telling the two AUTHORITY errors apart (§ AUTHORITY):
+ * { reason, malformed } — malformed true when the value breaks RFC 3986's
+ * syntax (MALFORMED_AUTHORITY), false when it is valid RFC 3986 but cannot
+ * be used here (INVALID_AUTHORITY: userinfo, a port outside 1-65535);
+ * null when fine.
+ */
+export function authorityError(a) { return checkAuthority(a, null); }
+
+var URI_USERINFO = new RegExp('^(?:[' + URI_UNRESERVED + URI_SUB_DELIMS.replace(/[\\\]\-^]/g, '\\$&') + ':]|%[0-9A-Fa-f]{2})*$');
+
+function checkAuthority(a, out) {
+  function bad(reason) { return { reason: reason, malformed: true }; }
+  function unusable(reason) { return { reason: reason, malformed: false }; }
+  if (typeof a !== 'string') return bad('not a string');
+  var userinfo = null, at = a.lastIndexOf('@');
+  if (at >= 0) { userinfo = a.slice(0, at); a = a.slice(at + 1); }
   var host, port = '';
   if (a.charAt(0) === '[') {
     var close = a.indexOf(']');
-    if (close < 0) return 'an IP literal without "]"';
+    if (close < 0) return bad('an IP literal without "]"');
     host = a.slice(1, close);
     var rest = a.slice(close + 1);
-    if (rest && rest.charAt(0) !== ':') return 'something after the IP literal';
+    if (rest && rest.charAt(0) !== ':') return bad('something after the IP literal');
     port = rest.slice(1);
-    if (!isIPv6(host) && !URI_IP_FUTURE.test(host)) return 'an invalid IP literal';
+    if (!isIPv6(host) && !URI_IP_FUTURE.test(host)) return bad('an invalid IP literal');
   } else {
     var colon = a.lastIndexOf(':');
     host = colon < 0 ? a : a.slice(0, colon);
     port = colon < 0 ? '' : a.slice(colon + 1);
-    if (!host) return 'an empty host';
-    if (!URI_REG_NAME.test(host)) return 'an invalid host';
+    if (!host) return bad('an empty host');
+    if (!URI_REG_NAME.test(host)) return bad('an invalid host');
   }
+  if (userinfo !== null && !URI_USERINFO.test(userinfo)) return bad('an invalid userinfo');
+  if (port !== '' && !/^\d+$/.test(port)) return bad('an invalid port');
+  // Valid RFC 3986 from here, but not usable: the URI becomes an https one,
+  // where RFC 9110 forbids userinfo; a port must be 1-65535.
+  if (userinfo !== null) return unusable('userinfo is not allowed');
   var portNum = 443;
   if (port !== '') {
-    if (!/^\d+$/.test(port)) return 'an invalid port';
     portNum = Number(port);
-    if (portNum < 1 || portNum > 65535) return 'a port out of range';
+    if (portNum < 1 || portNum > 65535) return unusable('a port out of range');
   }
   if (out) { out.host = host; out.port = portNum; }
   return null;
